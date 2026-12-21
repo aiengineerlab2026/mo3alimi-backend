@@ -1,0 +1,207 @@
+import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import type { Env } from '../../config/env.js';
+import type { Db } from '../../db/client.js';
+import { aiUsage, llmSettings } from '../../db/schema.js';
+import { audit } from '../../shared/audit.js';
+import { AppError } from '../../shared/http/errors.js';
+import { LlmError, MODEL_KEYS, type LlmEvent, type LlmProvider, type LlmRequest, type ModelKey } from './llm.js';
+import { geminiProvider } from './providers/gemini.js';
+import { openAiProvider } from './providers/openai.js';
+
+const NOT_CONFIGURED_MESSAGES = {
+  none: 'No AI model is active. An administrator must test and activate a model.',
+  missing_credentials: 'The active AI model has no API credentials configured on the server.',
+  missing_model: 'The active AI model has no provider model identifier configured on the server.',
+} as const;
+
+const ERROR_STATUS: Record<LlmError['code'], number> = {
+  AI_NOT_CONFIGURED: 503,
+  AI_AUTH_FAILED: 503,
+  AI_MODEL_UNAVAILABLE: 503,
+  AI_RATE_LIMITED: 429,
+  AI_TIMEOUT: 504,
+  AI_PROVIDER_ERROR: 502,
+};
+
+const toAppError = (e: unknown) =>
+  e instanceof LlmError
+    ? new AppError(ERROR_STATUS[e.code], e.code, 'The AI service is unavailable right now. Please try again.')
+    : e;
+
+function parsePricing(spec: string) {
+  const out = new Map<string, { input: number; output: number }>();
+  for (const part of spec.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const [key, i, o] = part.split(':');
+    if (key && Number.isFinite(Number(i)) && Number.isFinite(Number(o))) out.set(key, { input: Number(i), output: Number(o) });
+  }
+  return out;
+}
+
+export interface AiCaller {
+  userId: string | null; // null = anonymous guest (quota enforced by the guest module)
+  feature: string; // chat | course_builder | grading | tutor | ...
+}
+
+export function createAiService(db: Db, env: Env, providers?: LlmProvider[]) {
+  const all = providers ?? [geminiProvider(env.GEMINI_API_KEY, env.GEMINI_MODEL), openAiProvider(env.OPENAI_API_KEY, env.OPENAI_MODEL)];
+  const byKey = new Map(all.map((p) => [p.key, p]));
+  const pricing = parsePricing(env.AI_PRICING);
+
+  const getProvider = (key: string) => {
+    const p = byKey.get(key as ModelKey);
+    if (!p) throw new AppError(404, 'NOT_FOUND', 'Unknown model');
+    return p;
+  };
+
+  async function activeKey() {
+    const [row] = await db.select().from(llmSettings).where(eq(llmSettings.id, 1)).limit(1);
+    return row?.activeModelKey ?? null;
+  }
+
+  /** Read per request: an admin's change applies to the next AI call, no redeploy. Never falls back silently. */
+  async function resolveActive(): Promise<LlmProvider> {
+    const key = await activeKey();
+    if (!key) throw new AppError(503, 'AI_NOT_CONFIGURED', NOT_CONFIGURED_MESSAGES.none);
+    const p = getProvider(key);
+    const status = p.status();
+    if (status !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', NOT_CONFIGURED_MESSAGES[status]);
+    return p;
+  }
+
+  async function assertQuota(userId: string | null) {
+    if (!userId) return;
+    const since = new Date(Date.now() - 24 * 3600_000);
+    const [row] = await db
+      .select({ used: sql<number>`coalesce(sum(${aiUsage.inputTokens} + ${aiUsage.outputTokens}), 0)::int` })
+      .from(aiUsage)
+      .where(and(eq(aiUsage.userId, userId), gte(aiUsage.createdAt, since)));
+    if ((row?.used ?? 0) >= env.AI_DAILY_TOKENS_PER_USER) {
+      throw new AppError(429, 'AI_QUOTA_EXCEEDED', 'Daily AI usage limit reached. Try again tomorrow.');
+    }
+  }
+
+  async function record(caller: AiCaller, p: LlmProvider, started: number, usage: { inputTokens: number; outputTokens: number }, error?: string) {
+    const price = pricing.get(p.key);
+    const cost = price ? (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1_000_000 : null;
+    await db.insert(aiUsage).values({
+      userId: caller.userId,
+      feature: caller.feature,
+      modelKey: p.key,
+      modelId: p.modelId,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      costUsd: cost === null ? null : cost.toFixed(6),
+      latencyMs: Date.now() - started,
+      status: error ? 'error' : 'ok',
+      errorCode: error ?? null,
+    });
+  }
+
+  /** The only path to a provider. Enforces quota, timeout and usage logging. */
+  async function* stream(caller: AiCaller, req: Omit<LlmRequest, 'signal'>, signal?: AbortSignal): AsyncIterable<LlmEvent & { model?: string }> {
+    await assertQuota(caller.userId);
+    const p = await resolveActive();
+    const started = Date.now();
+    const timeout = AbortSignal.timeout(env.AI_TIMEOUT_MS);
+    let usage = { inputTokens: 0, outputTokens: 0 };
+    try {
+      for await (const ev of p.stream({ ...req, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })) {
+        if (ev.type === 'done') usage = ev.usage;
+        yield ev.type === 'done' ? { ...ev, model: p.displayName } : ev;
+      }
+      await record(caller, p, started, usage);
+    } catch (e) {
+      const code = e instanceof LlmError ? e.code : timeout.aborted ? 'AI_TIMEOUT' : 'AI_PROVIDER_ERROR';
+      await record(caller, p, started, usage, code);
+      throw toAppError(e instanceof LlmError ? e : new LlmError(code));
+    }
+  }
+
+  return {
+    stream,
+    resolveActive,
+
+    /** Structured output validated against `schema`; one retry on invalid output, then a safe failure. */
+    async generateObject<T extends z.ZodType>(caller: AiCaller, req: Omit<LlmRequest, 'signal' | 'jsonSchema'>, schema: T): Promise<z.output<T>> {
+      const jsonSchema = z.toJSONSchema(schema, { target: 'draft-7' }) as Record<string, unknown>;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let text = '';
+        for await (const ev of stream(caller, { ...req, jsonSchema })) if (ev.type === 'text') text += ev.text;
+        try {
+          const parsed = schema.safeParse(JSON.parse(text));
+          if (parsed.success) return parsed.data;
+        } catch {
+          /* retry */
+        }
+      }
+      throw new AppError(502, 'AI_INVALID_OUTPUT', 'The AI returned an invalid response. Please try again.');
+    },
+
+    async listModels() {
+      const active = await activeKey();
+      return MODEL_KEYS.map((key) => {
+        const p = getProvider(key);
+        // modelId is configuration, not a secret; keys are never returned.
+        return { key, displayName: p.displayName, provider: p.provider, modelId: p.modelId || null, status: p.status(), active: active === key };
+      });
+    },
+
+    async testModel(key: ModelKey, actorId: string) {
+      const p = getProvider(key);
+      const status = p.status();
+      let result: { ok: boolean; code: string };
+      if (status !== 'ready') {
+        result = { ok: false, code: status === 'missing_credentials' ? 'MISSING_CREDENTIALS' : 'MISSING_MODEL_ID' };
+      } else {
+        try {
+          await p.verify(AbortSignal.timeout(10_000));
+          result = { ok: true, code: 'OK' };
+        } catch (e) {
+          result = { ok: false, code: e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR' };
+        }
+      }
+      await audit(db, { actorId, action: 'ai.model_tested', targetType: 'llm_model', targetId: key, metadata: result });
+      return { key, ...result, testedAt: new Date().toISOString() };
+    },
+
+    /** Activation requires a passing connectivity test. */
+    async activate(key: ModelKey, actorId: string) {
+      const test = await this.testModel(key, actorId);
+      if (!test.ok) throw new AppError(409, 'MODEL_NOT_READY', `Model cannot be activated: ${test.code}`);
+      const previous = await activeKey();
+      await db
+        .insert(llmSettings)
+        .values({ id: 1, activeModelKey: key, updatedBy: actorId, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: llmSettings.id, set: { activeModelKey: key, updatedBy: actorId, updatedAt: new Date() } });
+      await audit(db, { actorId, action: 'ai.model_activated', targetType: 'llm_model', targetId: key, metadata: { previous } });
+      return this.listModels();
+    },
+
+    async usageSummary() {
+      const since = new Date(Date.now() - 30 * 24 * 3600_000);
+      const byModel = await db
+        .select({
+          modelKey: aiUsage.modelKey,
+          feature: aiUsage.feature,
+          requests: sql<number>`count(*)::int`,
+          errors: sql<number>`count(*) filter (where ${aiUsage.status} = 'error')::int`,
+          inputTokens: sql<number>`coalesce(sum(${aiUsage.inputTokens}),0)::int`,
+          outputTokens: sql<number>`coalesce(sum(${aiUsage.outputTokens}),0)::int`,
+          costUsd: sql<string | null>`sum(${aiUsage.costUsd})::text`,
+        })
+        .from(aiUsage)
+        .where(gte(aiUsage.createdAt, since))
+        .groupBy(aiUsage.modelKey, aiUsage.feature);
+      const recentErrors = await db
+        .select({ id: aiUsage.id, modelKey: aiUsage.modelKey, feature: aiUsage.feature, errorCode: aiUsage.errorCode, createdAt: aiUsage.createdAt })
+        .from(aiUsage)
+        .where(eq(aiUsage.status, 'error'))
+        .orderBy(desc(aiUsage.createdAt))
+        .limit(20);
+      return { pricingConfigured: pricing.size > 0, byModel, recentErrors };
+    },
+  };
+}
+
+export type AiService = ReturnType<typeof createAiService>;

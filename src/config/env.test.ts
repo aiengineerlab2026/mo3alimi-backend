@@ -1,0 +1,36 @@
+import { describe, expect, it } from 'vitest';
+import { loadEnv } from './env.js';
+
+describe('loadEnv', () => {
+  it('applies safe defaults', () => {
+    const env = loadEnv({});
+    expect(env.CORS_ORIGINS).toEqual(['http://localhost:3000']);
+    expect(env.TRUST_PROXY).toBe(false);
+  });
+
+  it('parses comma-separated origins', () => {
+    expect(loadEnv({ CORS_ORIGINS: 'https://a.test, https://b.test' }).CORS_ORIGINS).toEqual([
+      'https://a.test',
+      'https://b.test',
+    ]);
+  });
+
+  it('rejects wildcard CORS', () => {
+    expect(() => loadEnv({ CORS_ORIGINS: '*' })).toThrow(/CORS_ORIGINS/);
+  });
+
+  it('rejects non-https origins in production', () => {
+    expect(() => loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'http://x.test' })).toThrow(/CORS_ORIGINS/);
+  });
+
+  it('does not echo invalid values', () => {
+    expect(() => loadEnv({ PORT: 'super-secret-value' })).toThrow(expect.not.stringContaining('super-secret-value'));
+  });
+});
+
+describe('database TLS', () => {
+  it('requires verified TLS in production', () => {
+    expect(() => loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://a.test' })).toThrow(/DATABASE_SSL/);
+    expect(loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://a.test', DATABASE_SSL: 'verify' }).DATABASE_SSL).toBe('verify');
+  });
+});

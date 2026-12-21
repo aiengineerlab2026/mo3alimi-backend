@@ -1,0 +1,111 @@
+/** Provider-independent LLM contract. Providers never see API keys from anywhere but backend env. */
+export const MODEL_KEYS = ['gemini-flash', 'gpt-sol'] as const;
+export type ModelKey = (typeof MODEL_KEYS)[number];
+
+export interface LlmMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+export interface LlmTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>; // JSON Schema
+}
+export interface LlmRequest {
+  system: string;
+  messages: LlmMessage[];
+  tools?: LlmTool[];
+  jsonSchema?: Record<string, unknown>;
+  maxOutputTokens?: number;
+  temperature?: number;
+  signal?: AbortSignal;
+}
+export interface LlmUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+export type LlmEvent =
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; name: string; args: unknown }
+  | { type: 'done'; usage: LlmUsage };
+
+export type ProviderStatus = 'ready' | 'missing_credentials' | 'missing_model';
+
+export type LlmErrorCode =
+  | 'AI_NOT_CONFIGURED'
+  | 'AI_AUTH_FAILED'
+  | 'AI_MODEL_UNAVAILABLE'
+  | 'AI_RATE_LIMITED'
+  | 'AI_TIMEOUT'
+  | 'AI_PROVIDER_ERROR';
+
+export class LlmError extends Error {
+  constructor(
+    readonly code: LlmErrorCode,
+    readonly retryable = false,
+  ) {
+    super(code);
+    this.name = 'LlmError';
+  }
+}
+
+export interface LlmProvider {
+  readonly key: ModelKey;
+  readonly displayName: string;
+  readonly provider: 'gemini' | 'openai';
+  readonly modelId: string;
+  status(): ProviderStatus;
+  /** Calls the provider's model metadata endpoint; throws LlmError when unusable. */
+  verify(signal?: AbortSignal): Promise<void>;
+  stream(req: LlmRequest): AsyncIterable<LlmEvent>;
+}
+
+/** Maps an HTTP status from a provider to a typed error. Provider bodies are never surfaced (they can echo input). */
+export function httpError(status: number): LlmError {
+  if (status === 401 || status === 403) return new LlmError('AI_AUTH_FAILED');
+  if (status === 404) return new LlmError('AI_MODEL_UNAVAILABLE');
+  if (status === 429) return new LlmError('AI_RATE_LIMITED', true);
+  if (status >= 500) return new LlmError('AI_PROVIDER_ERROR', true);
+  return new LlmError('AI_PROVIDER_ERROR');
+}
+
+/** fetch with bounded retries for transient failures (before any output is consumed). */
+export async function fetchWithRetry(url: string, init: RequestInit, attempts = 3): Promise<Response> {
+  for (let i = 0; ; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok) return res;
+      const err = httpError(res.status);
+      await res.body?.cancel();
+      if (!err.retryable || i >= attempts - 1) throw err;
+    } catch (e) {
+      if (e instanceof LlmError) {
+        if (!e.retryable || i >= attempts - 1) throw e;
+      } else if (init.signal?.aborted) {
+        throw new LlmError('AI_TIMEOUT');
+      } else if (i >= attempts - 1) {
+        throw new LlmError('AI_PROVIDER_ERROR');
+      }
+    }
+    await new Promise((r) => setTimeout(r, 400 * 2 ** i));
+  }
+}
+
+/** Parses a text/event-stream body into the JSON payloads of its `data:` lines. */
+export async function* sseJson(body: ReadableStream<Uint8Array> | null): AsyncIterable<unknown> {
+  if (!body) throw new LlmError('AI_PROVIDER_ERROR');
+  const decoder = new TextDecoder();
+  let buf = '';
+  for await (const chunk of body) {
+    buf += decoder.decode(chunk, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      yield JSON.parse(data);
+    }
+  }
+}

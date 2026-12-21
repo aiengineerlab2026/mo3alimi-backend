@@ -1,0 +1,62 @@
+import { z } from 'zod';
+
+const csv = z
+  .string()
+  .transform((s) => s.split(',').map((x) => x.trim()).filter(Boolean));
+
+const schema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    HOST: z.string().default('0.0.0.0'),
+    PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    LOG_LEVEL: z
+      .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+      .default('info'),
+    // Exact origins allowed to call the API with credentials. Never "*".
+    CORS_ORIGINS: csv.default(['http://localhost:3000']),
+    // Only enable behind a proxy you control, or client IPs (rate limits, audit logs) can be spoofed.
+    TRUST_PROXY: z.stringbool().default(false),
+    RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+    // Supabase: use the direct connection (IPv6) or the shared pooler in *session* mode (port 5432, IPv4).
+    DATABASE_URL: z.string().default('postgres://mo3alimi:mo3alimi_dev_only@127.0.0.1:5433/mo3alimi'),
+    // verify = TLS with certificate verification (Supabase: set DATABASE_CA_CERT to the downloaded CA file).
+    // no-verify = TLS without verification (development only). disable = local Docker.
+    DATABASE_SSL: z.enum(['disable', 'verify', 'no-verify']).default('disable'),
+    DATABASE_CA_CERT: z.string().default(''),
+    // Public URL of the frontend; used to build password-reset links.
+    APP_URL: z.url().default('http://localhost:3000'),
+    SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24 * 7),
+    // LLM credentials: backend env only. Empty = provider shows "missing credentials".
+    GEMINI_API_KEY: z.string().default(''),
+    GEMINI_MODEL: z.string().default(''),
+    GEMINI_EMBEDDING_MODEL: z.string().default(''),
+    OPENAI_API_KEY: z.string().default(''),
+    OPENAI_MODEL: z.string().default(''),
+    AI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+    AI_DAILY_TOKENS_PER_USER: z.coerce.number().int().positive().default(300_000),
+    // Optional USD prices per 1M tokens for cost estimates, e.g. "gemini-flash:0.3:2.5,gpt-sol:1.25:10".
+    AI_PRICING: z.string().default(''),
+    GUEST_MESSAGE_LIMIT: z.coerce.number().int().min(0).default(5),
+    GUEST_IP_DAILY_LIMIT: z.coerce.number().int().min(0).default(100),
+  })
+  .superRefine((env, ctx) => {
+    if (env.NODE_ENV === 'production' && env.DATABASE_SSL !== 'verify') {
+      ctx.addIssue({ code: 'custom', path: ['DATABASE_SSL'], message: 'Production requires DATABASE_SSL=verify' });
+    }
+    for (const origin of env.CORS_ORIGINS) {
+      if (origin === '*' || (env.NODE_ENV === 'production' && !origin.startsWith('https://'))) {
+        ctx.addIssue({ code: 'custom', path: ['CORS_ORIGINS'], message: `Disallowed origin: ${origin}` });
+      }
+    }
+  });
+
+export type Env = z.infer<typeof schema>;
+
+/** Fails fast at startup; messages name the variable, never its value. */
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  const result = schema.safeParse(source);
+  if (!result.success) {
+    throw new Error(`Invalid environment configuration:\n${z.prettifyError(result.error)}`);
+  }
+  return result.data;
+}

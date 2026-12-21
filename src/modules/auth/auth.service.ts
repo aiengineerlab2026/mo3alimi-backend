@@ -1,0 +1,155 @@
+import { and, eq, gt, isNull, or, sql } from 'drizzle-orm';
+import type { Env } from '../../config/env.js';
+import type { Db } from '../../db/client.js';
+import { passwordResets, sessions, users } from '../../db/schema.js';
+import { audit } from '../../shared/audit.js';
+import { randomToken, sha256 } from '../../shared/crypto.js';
+import { AppError } from '../../shared/http/errors.js';
+import type { PublicUser } from './auth.schemas.js';
+import { dummyVerify, hashPassword, verifyPassword } from './password.js';
+
+type UserRow = typeof users.$inferSelect;
+export type AuthUser = PublicUser & { sessionId: string };
+
+const toPublic = (u: UserRow): PublicUser => ({
+  id: u.id,
+  username: u.username,
+  displayName: u.displayName,
+  role: u.role,
+  locale: u.locale,
+  mustChangePassword: u.mustChangePassword,
+});
+
+const invalidCredentials = () => new AppError(401, 'INVALID_CREDENTIALS', 'Invalid username or password');
+const IDLE_MS = 48 * 3600_000;
+
+export function createAuthService(db: Db, env: Env, log: { warn: (o: object, m: string) => void }) {
+  async function createSession(user: UserRow, ip?: string) {
+    const token = randomToken();
+    const expiresAt = new Date(Date.now() + env.SESSION_TTL_HOURS * 3600_000);
+    await db.insert(sessions).values({ tokenHash: sha256(token), userId: user.id, expiresAt, ip: ip ?? null });
+    return { token, expiresAt: expiresAt.toISOString(), user: toPublic(user) };
+  }
+
+  return {
+    async register(input: {
+      role: 'teacher' | 'student';
+      username: string;
+      email: string;
+      displayName: string;
+      password: string;
+      locale: string;
+    }, ip?: string) {
+      const passwordHash = await hashPassword(input.password);
+      const [user] = await db
+        .insert(users)
+        .values({ ...input, passwordHash })
+        .onConflictDoNothing()
+        .returning();
+      // Same message for username or email taken; don't reveal which.
+      if (!user) throw new AppError(409, 'ACCOUNT_EXISTS', 'An account with these details already exists');
+      await audit(db, { actorId: user.id, action: 'auth.register', targetType: 'user', targetId: user.id, metadata: { role: user.role }, ...(ip ? { ip } : {}) });
+      return createSession(user, ip);
+    },
+
+    async login(identifier: string, password: string, ip?: string) {
+      const [user] = await db
+        .select()
+        .from(users)
+        .where(or(eq(users.username, identifier), eq(users.email, identifier)))
+        .limit(1);
+      if (!user) {
+        await dummyVerify(password);
+        throw invalidCredentials();
+      }
+      const ok = await verifyPassword(user.passwordHash, password);
+      const devSeedBlocked = user.devSeed && env.NODE_ENV !== 'development';
+      if (!ok || user.disabled || devSeedBlocked) {
+        await audit(db, { actorId: user.id, action: 'auth.login_failed', targetType: 'user', targetId: user.id, metadata: { reason: !ok ? 'password' : user.disabled ? 'disabled' : 'dev_seed' }, ...(ip ? { ip } : {}) });
+        throw invalidCredentials();
+      }
+      await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, user.id));
+      await audit(db, { actorId: user.id, action: 'auth.login', targetType: 'user', targetId: user.id, ...(ip ? { ip } : {}) });
+      return createSession(user, ip);
+    },
+
+    /** Resolves a bearer token to a user, enforcing expiry, idle timeout and disabled accounts. */
+    async authenticate(token: string): Promise<AuthUser | null> {
+      const now = new Date();
+      const [row] = await db
+        .select({ session: sessions, user: users })
+        .from(sessions)
+        .innerJoin(users, eq(users.id, sessions.userId))
+        .where(and(eq(sessions.tokenHash, sha256(token)), gt(sessions.expiresAt, now)))
+        .limit(1);
+      if (!row || row.user.disabled) return null;
+      if (row.user.devSeed && env.NODE_ENV !== 'development') return null;
+      if (now.getTime() - row.session.lastSeenAt.getTime() > IDLE_MS) {
+        await db.delete(sessions).where(eq(sessions.id, row.session.id));
+        return null;
+      }
+      if (now.getTime() - row.session.lastSeenAt.getTime() > 5 * 60_000) {
+        await db.update(sessions).set({ lastSeenAt: now }).where(eq(sessions.id, row.session.id));
+      }
+      return { ...toPublic(row.user), sessionId: row.session.id };
+    },
+
+    async logout(sessionId: string) {
+      await db.delete(sessions).where(eq(sessions.id, sessionId));
+    },
+
+    async changePassword(user: AuthUser, current: string, next: string) {
+      const [row] = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
+      if (!row || !(await verifyPassword(row.passwordHash, current))) {
+        throw new AppError(400, 'INVALID_PASSWORD', 'Current password is incorrect');
+      }
+      if (current === next) throw new AppError(400, 'PASSWORD_REUSED', 'Choose a new password');
+      await db
+        .update(users)
+        .set({ passwordHash: await hashPassword(next), mustChangePassword: false, devSeed: false })
+        .where(eq(users.id, user.id));
+      // Revoke every other session.
+      await db.delete(sessions).where(and(eq(sessions.userId, user.id), sql`${sessions.id} <> ${user.sessionId}`));
+      await audit(db, { actorId: user.id, action: 'auth.password_changed', targetType: 'user', targetId: user.id });
+    },
+
+    async requestPasswordReset(email: string) {
+      const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+      if (!user || user.disabled) return; // uniform response; no enumeration
+      const token = randomToken();
+      await db.insert(passwordResets).values({
+        userId: user.id,
+        tokenHash: sha256(token),
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+      });
+      await audit(db, { actorId: user.id, action: 'auth.password_reset_requested', targetType: 'user', targetId: user.id });
+      const link = `${env.APP_URL}/${user.locale}/reset-password#token=${token}`;
+      if (env.NODE_ENV === 'development') {
+        // ponytail: no email provider yet. Dev-only delivery via the local log; production needs a mailer.
+        log.warn({ userId: user.id, link }, 'DEV ONLY password reset link');
+      }
+      return link;
+    },
+
+    async confirmPasswordReset(token: string, next: string) {
+      const now = new Date();
+      const [reset] = await db
+        .select()
+        .from(passwordResets)
+        .where(and(eq(passwordResets.tokenHash, sha256(token)), isNull(passwordResets.usedAt), gt(passwordResets.expiresAt, now)))
+        .limit(1);
+      if (!reset) throw new AppError(400, 'INVALID_RESET_TOKEN', 'This reset link is invalid or has expired');
+      await db.transaction(async (tx) => {
+        await tx.update(passwordResets).set({ usedAt: now }).where(eq(passwordResets.id, reset.id));
+        await tx
+          .update(users)
+          .set({ passwordHash: await hashPassword(next), mustChangePassword: false, devSeed: false })
+          .where(eq(users.id, reset.userId));
+        await tx.delete(sessions).where(eq(sessions.userId, reset.userId));
+      });
+      await audit(db, { actorId: reset.userId, action: 'auth.password_reset', targetType: 'user', targetId: reset.userId });
+    },
+  };
+}
+
+export type AuthService = ReturnType<typeof createAuthService>;
