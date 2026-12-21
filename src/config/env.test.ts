@@ -28,6 +28,18 @@ describe('loadEnv', () => {
   });
 });
 
+describe('supabase env', () => {
+  it('allows both empty', () => {
+    const env = loadEnv({});
+    expect(env.SUPABASE_URL).toBe('');
+    expect(env.SUPABASE_PUBLISHABLE_KEY).toBe('');
+  });
+
+  it('rejects a url without a key', () => {
+    expect(() => loadEnv({ SUPABASE_URL: 'https://example.supabase.co' })).toThrow(/SUPABASE_PUBLISHABLE_KEY/);
+  });
+});
+
 describe('database TLS', () => {
   it('requires verified TLS in production', () => {
     expect(() => loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://a.test' })).toThrow(/DATABASE_SSL/);

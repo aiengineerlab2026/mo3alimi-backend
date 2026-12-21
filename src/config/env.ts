@@ -17,6 +17,10 @@ const schema = z
     // Only enable behind a proxy you control, or client IPs (rate limits, audit logs) can be spoofed.
     TRUST_PROXY: z.stringbool().default(false),
     RATE_LIMIT_MAX: z.coerce.number().int().positive().default(300),
+    // Hosted project URL (https://xxxx.supabase.co). Empty locally when using Docker Postgres.
+    SUPABASE_URL: z.union([z.url(), z.literal('')]).default(''),
+    // Publishable (anon) key. Never a service_role secret. Empty when unused.
+    SUPABASE_PUBLISHABLE_KEY: z.string().default(''),
     // Supabase: use the direct connection (IPv6) or the shared pooler in *session* mode (port 5432, IPv4).
     DATABASE_URL: z.string().default('postgres://mo3alimi:mo3alimi_dev_only@127.0.0.1:5433/mo3alimi'),
     // verify = TLS with certificate verification (Supabase: set DATABASE_CA_CERT to the downloaded CA file).
@@ -47,6 +51,13 @@ const schema = z
       if (origin === '*' || (env.NODE_ENV === 'production' && !origin.startsWith('https://'))) {
         ctx.addIssue({ code: 'custom', path: ['CORS_ORIGINS'], message: `Disallowed origin: ${origin}` });
       }
+    }
+    if (Boolean(env.SUPABASE_URL) !== Boolean(env.SUPABASE_PUBLISHABLE_KEY)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [env.SUPABASE_URL ? 'SUPABASE_PUBLISHABLE_KEY' : 'SUPABASE_URL'],
+        message: 'SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must both be set or both empty',
+      });
     }
   });
 
