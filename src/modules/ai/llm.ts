@@ -68,6 +68,15 @@ export interface Embedder {
   embed(texts: string[], task: 'document' | 'query', signal: AbortSignal): Promise<number[][]>;
 }
 
+/** Text-to-speech model for narration (GEMINI_TTS_MODEL). Returns a complete WAV file. */
+export interface SpeechSynth {
+  readonly key: string;
+  readonly modelId: string;
+  readonly voice: string;
+  status(): ProviderStatus;
+  synthesize(text: string, signal: AbortSignal): Promise<{ wav: Buffer; usage: LlmUsage }>;
+}
+
 /** Maps an HTTP status from a provider to a typed error. Provider bodies are never surfaced (they can echo input). */
 export function httpError(status: number): LlmError {
   if (status === 401 || status === 403) return new LlmError('AI_AUTH_FAILED');

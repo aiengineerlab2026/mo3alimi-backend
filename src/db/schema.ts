@@ -458,3 +458,23 @@ export const promptHides = app
     (t) => [primaryKey({ columns: [t.userId, t.promptId] }), index('prompt_hides_user_idx').on(t.userId)],
   )
   .enableRLS();
+
+/**
+ * Narration audio cache. Key = sha256(course | model | voice | text): entries are never shared across courses.
+ * ponytail: WAV in bytea (~1 MB per 20 s); move to private object storage when the table grows.
+ */
+export const ttsAudio = app
+  .table(
+    'tts_audio',
+    {
+      key: text('key').primaryKey(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      modelId: text('model_id').notNull(),
+      audio: bytea('audio').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [index('tts_audio_course_idx').on(t.courseId)],
+  )
+  .enableRLS();

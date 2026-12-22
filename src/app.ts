@@ -13,7 +13,7 @@ import {
 import type { Env } from './config/env.js';
 import { createDb, dbConfigFromEnv, type Db } from './db/client.js';
 import { createAiService } from './modules/ai/ai.service.js';
-import type { Embedder, LlmProvider } from './modules/ai/llm.js';
+import type { Embedder, LlmProvider, SpeechSynth } from './modules/ai/llm.js';
 import { adminRoutes } from './modules/admin/admin.routes.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
@@ -35,6 +35,7 @@ export interface AppDeps {
   db?: Db; // tests inject the test database
   llmProviders?: LlmProvider[]; // tests inject fake providers
   embedder?: Embedder;
+  speech?: SpeechSynth;
   jobs?: JobQueue; // tests inject an inline runner
 }
 
@@ -78,7 +79,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     app.addHook('onClose', () => created.pool.end());
   }
   const auth = createAuthService(db, env, app.log);
-  const ai = createAiService(db, env, deps.llmProviders, deps.embedder);
+  const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech);
   let queue = deps.jobs;
   if (!queue) {
     const boss = pgBossJobs(env.DATABASE_URL, app.log);

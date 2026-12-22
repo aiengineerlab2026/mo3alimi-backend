@@ -229,6 +229,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       return sectionWithCount(id);
     },
 
+    /** Narration audio for text the teacher previews in their own section (quota and per-course cache apply). */
+    async speech(owner: Owner, sectionId: string, text: string) {
+      const { course } = await ownSection(owner, sectionId);
+      return ai.speech({ userId: owner.id, feature: 'narration' }, course.id, text);
+    },
+
     async getSection(owner: Owner, sectionId: string) {
       const { section } = await ownSection(owner, sectionId);
       return { section: await sectionWithCount(section.id), parts: (await listParts(section.id)).map(asPart), draft: readDraft(section.draftPlan) };

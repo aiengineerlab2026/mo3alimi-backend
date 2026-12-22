@@ -1,12 +1,13 @@
+import { createHash } from 'node:crypto';
 import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { aiUsage, llmSettings } from '../../db/schema.js';
+import { aiUsage, llmSettings, ttsAudio } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { AppError } from '../../shared/http/errors.js';
-import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type ModelKey } from './llm.js';
-import { geminiEmbedder, geminiProvider } from './providers/gemini.js';
+import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type ModelKey, type SpeechSynth } from './llm.js';
+import { geminiEmbedder, geminiProvider, geminiSpeech } from './providers/gemini.js';
 import { openAiProvider } from './providers/openai.js';
 import { clipUntrusted, formatZodIssues, parseJsonPayload } from './structured-output.js';
 
@@ -44,8 +45,9 @@ export interface AiCaller {
   feature: string; // chat | course_builder | grading | tutor | ...
 }
 
-export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder) {
+export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth) {
   const embedder = embedderOverride ?? geminiEmbedder(env.GEMINI_API_KEY, env.GEMINI_EMBEDDING_MODEL);
+  const speech = speechOverride ?? geminiSpeech(env.GEMINI_API_KEY, env.GEMINI_TTS_MODEL, env.GEMINI_TTS_VOICE);
   const all = providers ?? [geminiProvider(env.GEMINI_API_KEY, env.GEMINI_MODEL), openAiProvider(env.OPENAI_API_KEY, env.OPENAI_MODEL)];
   const byKey = new Map(all.map((p) => [p.key, p]));
   const pricing = parsePricing(env.AI_PRICING);
@@ -140,6 +142,31 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
       } catch (e) {
         const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
         await record(caller, embedder, started, usage, code);
+        throw toAppError(e instanceof LlmError ? e : new LlmError(code));
+      }
+    },
+
+    speechReady: () => speech.status() === 'ready',
+
+    /**
+     * Narration audio (WAV). Cached per course: the same text in the same course is synthesised once.
+     * The text is spoken, never interpreted: the TTS model has no tools and its output is audio only.
+     */
+    async speech(caller: AiCaller, courseId: string, text: string): Promise<Buffer> {
+      if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
+      const key = createHash('sha256').update(`${courseId}\0${speech.modelId}\0${speech.voice}\0${text}`).digest('hex');
+      const [hit] = await db.select({ audio: ttsAudio.audio }).from(ttsAudio).where(and(eq(ttsAudio.key, key), eq(ttsAudio.courseId, courseId))).limit(1);
+      if (hit) return hit.audio;
+      await assertQuota(caller.userId);
+      const started = Date.now();
+      try {
+        const { wav, usage } = await speech.synthesize(text, AbortSignal.timeout(env.AI_TIMEOUT_MS));
+        await record(caller, speech, started, usage);
+        await db.insert(ttsAudio).values({ key, courseId, modelId: speech.modelId, audio: wav }).onConflictDoNothing();
+        return wav;
+      } catch (e) {
+        const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
+        await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, code);
         throw toAppError(e instanceof LlmError ? e : new LlmError(code));
       }
     },

@@ -5,7 +5,7 @@ import { loadEnv } from '../src/config/env.js';
 import { createDb } from '../src/db/client.js';
 import { users } from '../src/db/schema.js';
 import { EMBEDDING_DIMS } from '../src/db/schema.js';
-import type { Embedder, LlmEvent, LlmProvider, ModelKey } from '../src/modules/ai/llm.js';
+import type { Embedder, LlmEvent, LlmProvider, ModelKey, SpeechSynth } from '../src/modules/ai/llm.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { hashPassword } from '../src/modules/auth/password.js';
 import { TEST_DATABASE_URL } from './global-setup.js';
@@ -69,9 +69,27 @@ export function fakeEmbedder() {
   return embedder;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder()): Promise<App> {
+/** Fake TTS: offline; returns a tiny WAV-shaped buffer per text. Records calls. */
+export function fakeSpeech(opts: { ready?: boolean } = {}) {
+  const calls: string[] = [];
+  const speech: SpeechSynth & { calls: string[] } = {
+    key: 'fake-tts',
+    modelId: 'fake-tts-001',
+    voice: 'Kore',
+    calls,
+    status: () => (opts.ready === false ? 'missing_model' : 'ready'),
+    synthesize: async (text) => {
+      calls.push(text);
+      await Promise.resolve();
+      return { wav: Buffer.concat([Buffer.from('RIFF'), Buffer.from(text)]), usage: { inputTokens: 10, outputTokens: 50 } };
+    },
+  };
+  return speech;
+}
+
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech });
   await app.ready();
   return app;
 }

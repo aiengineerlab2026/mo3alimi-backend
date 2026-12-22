@@ -1,5 +1,5 @@
 import { EMBEDDING_DIMS } from '../../../db/schema.js';
-import { fetchWithRetry, httpError, LlmError, sseJson, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest } from '../llm.js';
+import { fetchWithRetry, httpError, LlmError, sseJson, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type SpeechSynth } from '../llm.js';
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -90,6 +90,59 @@ export function geminiEmbedder(apiKey: string, modelId: string): Embedder {
       const vectors = (body.embeddings ?? []).map((e) => e.values ?? []);
       if (vectors.length !== texts.length || vectors.some((v) => v.length !== EMBEDDING_DIMS)) throw new LlmError('AI_PROVIDER_ERROR');
       return vectors;
+    },
+  };
+}
+
+/** RIFF/WAVE header for 16-bit mono PCM. */
+export function wavFromPcm(pcm: Buffer, sampleRate: number): Buffer {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0);
+  h.writeUInt32LE(36 + pcm.length, 4);
+  h.write('WAVEfmt ', 8);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20); // PCM
+  h.writeUInt16LE(1, 22); // mono
+  h.writeUInt32LE(sampleRate, 24);
+  h.writeUInt32LE(sampleRate * 2, 28);
+  h.writeUInt16LE(2, 32);
+  h.writeUInt16LE(16, 34);
+  h.write('data', 36);
+  h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
+}
+
+/**
+ * Gemini native TTS. Send the plain text only: this model reads any style instruction aloud and rejects
+ * systemInstruction. It returns a WAV file (some versions return raw 16-bit PCM, which is wrapped).
+ */
+export function geminiSpeech(apiKey: string, modelId: string, voice: string): SpeechSynth {
+  const headers = { 'x-goog-api-key': apiKey, 'content-type': 'application/json' };
+  return {
+    key: 'gemini-tts',
+    modelId,
+    voice,
+    status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
+    async synthesize(text, signal) {
+      const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text }] }],
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } },
+        }),
+        signal,
+      });
+      const body = (await res.json()) as {
+        candidates?: { content?: { parts?: { inlineData?: { mimeType?: string; data?: string } }[] } }[];
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      const inline = body.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData;
+      if (!inline?.data) throw new LlmError('AI_PROVIDER_ERROR');
+      const bytes = Buffer.from(inline.data, 'base64');
+      const rate = Number(/rate=(\d+)/.exec(inline.mimeType ?? '')?.[1] ?? 24000);
+      const wav = bytes.subarray(0, 4).toString() === 'RIFF' ? bytes : wavFromPcm(bytes, rate);
+      return { wav, usage: { inputTokens: body.usageMetadata?.promptTokenCount ?? 0, outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0 } };
     },
   };
 }

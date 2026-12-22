@@ -94,6 +94,16 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     (req) => courses.approveSection(requireUser(req), req.params.id),
   );
 
+  // Binary WAV body: Fastify sends Buffers as-is, so the response schema documents rather than serializes.
+  app.post(
+    '/sections/:id/speech',
+    {
+      config: { ...teacher, rateLimit: { max: 60, timeWindow: '1 minute' } },
+      schema: { tags, params: idParam, body: z.object({ text: z.string().trim().min(1).max(1500) }), response: { 200: z.instanceof(Buffer).describe('audio/wav') } },
+    },
+    async (req, reply) => reply.type('audio/wav').header('cache-control', 'private, max-age=86400').send(await courses.speech(requireUser(req), req.params.id, req.body.text)),
+  );
+
   app.post('/sections/:id/draft/accept', { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } }, (req) =>
     courses.acceptDraft(requireUser(req), req.params.id),
   );
