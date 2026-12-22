@@ -20,9 +20,9 @@ describe('prompts catalog', () => {
       const res = await app.inject({ method: 'GET', url: '/api/v1/prompts', headers });
       expect(res.statusCode).toBe(200);
       const { items } = res.json<{ items: { id: string; kind: string; body: string }[] }>();
-      expect(items.map((i) => i.id)).toEqual(['section-system', 'section-user', 'section-grounding-none', 'section-grounding-refs']);
+      expect(items.map((i) => i.id)).toEqual(['section-storyline', 'section-system', 'section-user', 'section-grounding-none', 'section-grounding-refs', 'section-review', 'tutor-system']);
       expect(items[0]?.kind).toBe('system');
-      expect(items[0]?.body).toContain('instructional designer');
+      expect(items.find((i) => i.id === 'section-system')?.body).toContain('instructional designer');
       expect(items.some((i) => i.body.includes('{teacherRequest}'))).toBe(true);
     }
     await app.close();

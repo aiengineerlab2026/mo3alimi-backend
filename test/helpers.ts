@@ -5,7 +5,8 @@ import { loadEnv } from '../src/config/env.js';
 import { createDb } from '../src/db/client.js';
 import { users } from '../src/db/schema.js';
 import { EMBEDDING_DIMS } from '../src/db/schema.js';
-import type { Embedder, LlmEvent, LlmProvider, ModelKey, SpeechSynth } from '../src/modules/ai/llm.js';
+import type { Embedder, LlmEvent, LlmProvider, LlmRequest, ModelKey, SpeechSynth } from '../src/modules/ai/llm.js';
+import { SECTION_REVIEW_SYSTEM_PROMPT, SECTION_STORYLINE_SYSTEM_PROMPT } from '../src/modules/courses/section-generation-prompts.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { hashPassword } from '../src/modules/auth/password.js';
 import { TEST_DATABASE_URL } from './global-setup.js';
@@ -22,21 +23,43 @@ export function resetDbBeforeEach() {
 
 export const FAKE_SECRET = 'sk-fake-secret-never-exposed';
 
-/** Fake LLM provider: deterministic, offline. Records the last request for assertions. */
-export function fakeProvider(key: ModelKey, opts: { ready?: boolean; reply?: string | (() => string); truncated?: boolean } = {}) {
+/** Valid storyline used when a test does not care about the planning step. */
+export const STORYLINE = JSON.stringify({ scenario: 'A bus stops suddenly', beats: [{ goal: 'Why passengers lurch', why: 'hook' }, { goal: 'Inertia', why: 'explain' }, { goal: 'Practice', why: 'apply' }], questions: [] });
+
+/**
+ * Fake LLM provider: deterministic, offline. Records requests for assertions.
+ * Section generation also runs a storyline and a review step: unless a test sets `storyline` / `review`, they
+ * get a valid storyline and an "ok" review and are recorded in `pipelineCalls`, so `calls` keeps the main requests.
+ */
+export function fakeProvider(
+  key: ModelKey,
+  opts: { ready?: boolean; reply?: string | ((req: LlmRequest) => string); truncated?: boolean; storyline?: string; review?: string } = {},
+) {
   const calls: unknown[] = [];
-  const provider: LlmProvider & { calls: unknown[] } = {
+  const pipelineCalls: LlmRequest[] = [];
+  const provider: LlmProvider & { calls: unknown[]; pipelineCalls: LlmRequest[] } = {
     key,
     displayName: key === 'gemini-flash' ? 'Gemini Flash 3.8' : 'GPT Sol',
     provider: key === 'gemini-flash' ? 'gemini' : 'openai',
     modelId: opts.ready === false ? '' : `${key}-test-id`,
     calls,
+    pipelineCalls,
     status: () => (opts.ready === false ? 'missing_credentials' : 'ready'),
     verify: async () => {},
     async *stream(req): AsyncIterable<LlmEvent> {
-      calls.push(req);
+      let text: string;
+      if (req.system === SECTION_STORYLINE_SYSTEM_PROMPT) {
+        pipelineCalls.push(req);
+        text = opts.storyline ?? STORYLINE;
+      } else if (req.system === SECTION_REVIEW_SYSTEM_PROMPT) {
+        pipelineCalls.push(req);
+        text = opts.review ?? '{"ok":true,"issues":[]}';
+      } else {
+        calls.push(req);
+        text = typeof opts.reply === 'function' ? opts.reply(req) : (opts.reply ?? `hello from ${key}`);
+      }
       await Promise.resolve();
-      yield { type: 'text', text: typeof opts.reply === 'function' ? opts.reply() : (opts.reply ?? `hello from ${key}`) };
+      yield { type: 'text', text };
       yield { type: 'done', usage: { inputTokens: 10, outputTokens: 5 }, truncated: opts.truncated ?? false };
     },
   };

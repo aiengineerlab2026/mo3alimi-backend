@@ -18,6 +18,9 @@ import {
   updateSectionBody,
   putDraftBody,
   sectionDraftView,
+  tutorAdaptation,
+  tutorBody,
+  tutorFeedback,
 } from './courses.schemas.js';
 import type { CoursesService } from './courses.service.js';
 import { audienceRecommendation, audienceSettings } from './audience.js';
@@ -29,6 +32,8 @@ const idParam = z.object({ id: z.uuid() });
 const tags = ['courses'];
 // courseAudience: what the section inherits, so the editor can show it next to the overrides.
 const sectionDetail = z.object({ section: sectionView, parts: z.array(teacherPartView), draft: sectionDraftView.nullable(), courseAudience: audienceSettings });
+// Never carries expected answers or rubrics: safe to reuse for student sessions.
+const tutorTurnView = z.discriminatedUnion('task', [tutorAdaptation.extend({ task: z.literal('adapt') }), tutorFeedback.extend({ task: z.literal('feedback') })]);
 const courseUpdateView = courseView.extend({ affectedSections: z.array(z.object({ id: z.uuid(), title: z.string() })) });
 const audienceRecommendationView = audienceRecommendation.extend({ language: z.enum(['ar', 'en']).nullable() });
 
@@ -98,6 +103,12 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
       schema: { tags, params: idParam, headers: z.object({ 'idempotency-key': z.string().min(8).max(100).optional() }), response: { 202: jobView } },
     },
     async (req, reply) => reply.code(202).send(await courses.requestGeneration(requireUser(req), req.params.id, req.headers['idempotency-key'])),
+  );
+  // Live tutor turn (preview): one LLM call per adapted part or answered question, so a tighter limit.
+  app.post(
+    '/sections/:id/tutor',
+    { config: { ...teacher, rateLimit: { max: 30, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: tutorBody, response: { 200: tutorTurnView } } },
+    (req) => courses.tutor(requireUser(req), req.params.id, req.body),
   );
   app.post(
     '/sections/:id/approve',

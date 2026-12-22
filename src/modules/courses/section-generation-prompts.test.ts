@@ -7,13 +7,8 @@ import {
 
 describe('section generation prompt catalog', () => {
   it('lists the templates used when creating a section, without live lesson text', () => {
-    expect(sectionGenerationPrompts.map((p) => p.id)).toEqual([
-      'section-system',
-      'section-user',
-      'section-grounding-none',
-      'section-grounding-refs',
-    ]);
-    expect(sectionGenerationPrompts[0]?.body).toBe(SECTION_GENERATION_SYSTEM_PROMPT);
+    expect(sectionGenerationPrompts.map((p) => p.id)).toEqual(['section-storyline', 'section-system', 'section-user', 'section-grounding-none', 'section-grounding-refs', 'section-review', 'tutor-system']);
+    expect(sectionGenerationPrompts.find((p) => p.id === 'section-system')?.body).toBe(SECTION_GENERATION_SYSTEM_PROMPT);
     expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('instructional designer');
     expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('<teacher_request>');
     expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('tashkeel');
@@ -38,5 +33,14 @@ describe('section generation prompt catalog', () => {
     expect(body).toContain('title: Physics');
     expect(body).toContain('<teacher_request>\nTeach Newton 1\n</teacher_request>');
     expect(body).toContain('general_knowledge');
+  });
+
+  it('asks for a storyline-driven tutor lesson without mandatory questions or static placeholders', () => {
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('<storyline>');
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('why an idea is needed before how');
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('no required number of questions');
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('usesAnswers');
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).toContain('Never write placeholders');
+    expect(SECTION_GENERATION_SYSTEM_PROMPT).not.toMatch(/MUST reuse that answer|include 1–2 interactive_question/);
   });
 });

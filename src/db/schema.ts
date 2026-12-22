@@ -226,6 +226,8 @@ export const courseSections = app
       autoAssessment: boolean('auto_assessment').notNull().default(false),
       // Set when the selected ranges exceeded the generation context and were narrowed by retrieval.
       contextWarning: text('context_warning'),
+      // The teaching storyline the parts were written from; context for the live tutor.
+      storyline: text('storyline').notNull().default(''),
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -278,6 +280,8 @@ export const teachingParts = app
       attachmentRequired: boolean('attachment_required').notNull().default(false),
       // Reference pages/images shown on screen while this part is narrated (validated against the section's references).
       visuals: jsonb('visuals').$type<PartVisual[]>().notNull().default(sql`'[]'::jsonb`),
+      // 1-based indexes of earlier questions whose answers the tutor adapts this part to at lesson time.
+      usesAnswers: jsonb('uses_answers').$type<number[]>().notNull().default(sql`'[]'::jsonb`),
       // Private: never serialized to students.
       expectedAnswer: text('expected_answer'),
       correctOptionId: text('correct_option_id'),

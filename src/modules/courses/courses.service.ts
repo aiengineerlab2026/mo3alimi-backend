@@ -7,7 +7,14 @@ import type { JobQueue } from '../../shared/jobs.js';
 import { AppError, must } from '../../shared/http/errors.js';
 import type { AiService } from '../ai/ai.service.js';
 import {
+  reviewSchema,
   sectionPlanSchema,
+  storylineSchema,
+  storylineText,
+  tutorAdaptation,
+  type tutorBody,
+  tutorFeedback,
+  QUESTION_TYPES,
   type createCourseBody,
   type putReferencesBody,
   type recommendAudienceBody,
@@ -23,7 +30,15 @@ import {
 import { AUDIENCE_RECOMMENDATION_SYSTEM, audiencePrompt, audienceRecommendation, audienceRecommendationContent, effectiveAudience, inheritsChange, readAudience, readOverride } from './audience.js';
 import { unpdfRender } from './render.js';
 import { chunkText, detectKind, extractUnits, IMAGE_MIME, IMAGE_READING_SYSTEM, imageReading, isImage, looksLikeInjection, MAX_DOCUMENTS_PER_COURSE, MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES, type DocKind } from './references.js';
-import { SECTION_GENERATION_GROUNDING_NONE, SECTION_GENERATION_SYSTEM_PROMPT, sectionGenerationUserContent } from './section-generation-prompts.js';
+import {
+  SECTION_GENERATION_GROUNDING_NONE,
+  SECTION_GENERATION_SYSTEM_PROMPT,
+  SECTION_REVIEW_SYSTEM_PROMPT,
+  SECTION_REVISION_INSTRUCTION,
+  SECTION_STORYLINE_SYSTEM_PROMPT,
+  sectionGenerationUserContent,
+  TUTOR_SYSTEM_PROMPT,
+} from './section-generation-prompts.js';
 
 export const GENERATE_JOB = 'section.generate';
 export const EXTRACT_JOB = 'document.extract';
@@ -340,7 +355,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       if (section.status !== 'review' || !section.draftPlan) throw new AppError(409, 'NO_DRAFT', 'There is no draft to save');
       // Visuals come from the client here: only the section's shown references survive.
       const { keep } = await allowedVisuals(section.id);
-      await db.update(courseSections).set({ draftPlan: { ...plan, parts: plan.parts.map(keep) }, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+      // The storyline is the generator's, not the client's; adaptation links must point at earlier questions.
+      const storyline = readDraft(section.draftPlan)?.storyline ?? '';
+      await db
+        .update(courseSections)
+        .set({ draftPlan: { ...plan, storyline, parts: cleanUsesAnswers(plan.parts.map(keep)) }, updatedAt: new Date() })
+        .where(eq(courseSections.id, section.id));
       return this.getSection(owner, sectionId);
     },
 
@@ -456,39 +476,62 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         if (refs.length) {
           await setPhase(job.id, 'indexing');
           await indexRanges(job.ownerId, course.id, refs);
-          await setPhase(job.id, 'generating');
           grounding = await buildGrounding(job.ownerId, course.id, section, refs);
-        } else {
-          await setPhase(job.id, 'generating');
         }
-        const plan = await ai.generateObject(
-          { userId: job.ownerId, feature: 'section_generation' },
-          {
-            system: SECTION_GENERATION_SYSTEM_PROMPT,
-            messages: [
-              {
-                role: 'user',
-                content: sectionGenerationUserContent({
-                  language: course.language,
-                  courseTitle: course.title,
-                  courseDescription: course.description,
-                  sectionTitle: section.title,
-                  audience: audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
-                  teacherRequest: section.description,
-                  groundingPrompt: grounding.prompt,
-                }),
-              },
-            ],
-            temperature: 0.4,
-            // Vocalised Arabic narration costs more tokens; too small a budget truncates the JSON.
-            maxOutputTokens: course.language === 'ar' ? 20_000 : 12_000,
-          },
-          sectionPlanSchema,
-        );
+        const base = {
+          language: course.language,
+          courseTitle: course.title,
+          courseDescription: course.description,
+          sectionTitle: section.title,
+          audience: audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
+          teacherRequest: section.description,
+          groundingPrompt: grounding.prompt,
+        };
+        const caller = { userId: job.ownerId, feature: 'section_generation' };
+        // Vocalised Arabic narration costs more tokens; too small a budget truncates the JSON.
+        const planBudget = course.language === 'ar' ? 20_000 : 12_000;
+
+        // 1. Storyline first, so every part develops one scenario. Best effort: parts can still be written without it.
+        await setPhase(job.id, 'planning');
+        const storyline = await ai
+          .generateObject(caller, { system: SECTION_STORYLINE_SYSTEM_PROMPT, messages: [{ role: 'user', content: sectionGenerationUserContent(base) }], temperature: 0.5, maxOutputTokens: 3000 }, storylineSchema)
+          .then(storylineText, (e: unknown) => {
+            if (!(e instanceof AppError)) throw e;
+            return '';
+          });
+
+        // 2. The parts, written from the storyline.
+        await setPhase(job.id, 'generating');
+        const content = sectionGenerationUserContent({ ...base, storyline });
+        let plan = await ai.generateObject(caller, { system: SECTION_GENERATION_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.4, maxOutputTokens: planBudget }, sectionPlanSchema);
+
+        // 3. Review for continuity, quality, question relevance and reference accuracy; one revision pass on issues.
+        // Best effort: a failed review or revision keeps the draft (the teacher still reviews it).
+        await setPhase(job.id, 'reviewing');
+        const draftJson = `<draft>\n${JSON.stringify(plan)}\n</draft>`;
+        const review = await ai
+          .generateObject(caller, { system: SECTION_REVIEW_SYSTEM_PROMPT, messages: [{ role: 'user', content: `${content}\n${draftJson}` }], temperature: 0, maxOutputTokens: 3000 }, reviewSchema)
+          .catch((e: unknown) => {
+            if (!(e instanceof AppError)) throw e;
+            return null;
+          });
+        if (review && !review.ok && review.issues.length) {
+          const issues = `<review_issues>\n${review.issues.map((x) => `part ${x.part} [${x.kind}]: ${x.problem} Fix: ${x.fix}`).join('\n')}\n</review_issues>`;
+          plan = await ai
+            .generateObject(
+              caller,
+              { system: SECTION_GENERATION_SYSTEM_PROMPT, messages: [{ role: 'user', content: `${content}\n${draftJson}\n${issues}\n${SECTION_REVISION_INSTRUCTION}` }], temperature: 0.3, maxOutputTokens: planBudget },
+              sectionPlanSchema,
+            )
+            .catch((e: unknown) => {
+              if (!(e instanceof AppError)) throw e;
+              return plan;
+            });
+        }
         // Saved parts stay untouched until the teacher reviews and accepts the draft.
         await db
           .update(courseSections)
-          .set({ draftPlan: toDraft(plan, grounding), status: 'review', lastError: null, updatedAt: new Date() })
+          .set({ draftPlan: toDraft(plan, grounding, storyline), status: 'review', lastError: null, updatedAt: new Date() })
           .where(eq(courseSections.id, section.id));
         await db.update(jobs).set({ status: 'succeeded', errorCode: null, updatedAt: new Date() }).where(eq(jobs.id, job.id));
       } catch (e) {
@@ -497,6 +540,69 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         if (sectionId) await db.update(courseSections).set({ status: 'failed', lastError: code, updatedAt: new Date() }).where(eq(courseSections.id, sectionId));
         if (!(e instanceof AppError)) throw e; // unexpected: let pg-boss record and retry
       }
+    },
+
+    /**
+     * Live tutor turn for one learner: adapts a part to their earlier answers, or responds to an answer.
+     * Teacher preview today (owner-scoped); student sessions will call it with an enrolment check and the same rules.
+     */
+    async tutor(owner: Owner, sectionId: string, input: z.output<typeof tutorBody>) {
+      const { section, course } = await ownSection(owner, sectionId);
+      const draft = readDraft(section.draftPlan);
+      if (input.source === 'draft' && (section.status !== 'review' || !draft)) throw new AppError(409, 'NO_DRAFT', 'There is no draft to preview');
+      const parts: TutorPart[] = input.source === 'draft' && draft ? draft.parts : (await listParts(section.id)).map(asPart);
+      const part = parts[input.part];
+      if (!part) throw notFound();
+      if (input.task === 'feedback' && !QUESTION_TYPES.has(part.type)) throw new AppError(422, 'NOT_A_QUESTION', 'This part does not ask the learner anything');
+      const answerText = (p: TutorPart, a: string | null) => {
+        if (a === null || !a.trim()) return '(skipped)';
+        const opt = p.options?.find((o) => o.id === a);
+        return neutralizeLesson(opt ? `${opt.id}: ${opt.text}` : a);
+      };
+      // Only answers to earlier questions count; the client cannot smuggle text in through other indexes.
+      const history = input.history
+        .filter((h) => h.part < input.part && QUESTION_TYPES.has(parts[h.part]?.type ?? ''))
+        .slice(-12)
+        .map((h) => {
+          const q = must(parts[h.part]);
+          return `<turn part="${h.part + 1}">\nquestion: ${q.question ?? q.title}\n<learner_answer>${answerText(q, h.answer)}</learner_answer>\n</turn>`;
+        });
+      const excerpts = await retrieveForSection(owner.id, course.id, section.id, `${part.title}\n${part.content}\n${input.answer ?? ''}`);
+      const storyline = (input.source === 'draft' ? draft?.storyline : section.storyline) ?? '';
+      const feedback = input.task === 'feedback';
+      const current = [
+        `<current_part index="${input.part + 1}" type="${part.type}">`,
+        `title: ${part.title}`,
+        `content:\n${part.content}`,
+        `narration:\n${part.narration}`,
+        part.question ? `question: ${part.question}` : '',
+        // Judging material for feedback only; the response schema never echoes it.
+        feedback && part.options ? `options: ${part.options.map((o) => `${o.id}: ${o.text}`).join(' | ')}` : '',
+        feedback && part.correctOptionId ? `correct_option: ${part.correctOptionId}` : '',
+        feedback && part.expectedAnswer ? `expected_answer: ${part.expectedAnswer}` : '',
+        feedback && part.rubric ? `rubric: ${part.rubric}` : '',
+        feedback && part.incorrectFeedback ? `misconception_guidance: ${part.incorrectFeedback}` : '',
+        '</current_part>',
+      ];
+      const content = [
+        `<course language="${course.language}">${course.title}</course>`,
+        audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
+        section.objectives.length ? `<objectives>\n${section.objectives.join('\n')}\n</objectives>` : '',
+        storyline ? `<storyline>\n${storyline}\n</storyline>` : '',
+        `<lesson_so_far>\n${parts.slice(0, input.part).map((p, i) => `${i + 1}. ${p.title}`).join('\n')}\n</lesson_so_far>`,
+        history.length ? `<lesson_history>\n${history.join('\n')}\n</lesson_history>` : '<lesson_history>(no answers yet)</lesson_history>',
+        excerpts.length
+          ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="T${i + 1}">\n${neutralizeTags(t)}\n</excerpt>`).join('\n')}\n</reference_documents>\n<source_mode>${section.sourceMode === 'references_only' ? 'references_only' : 'references_and_general'}</source_mode>`
+          : '',
+        ...current,
+        `<task>${input.task}</task>`,
+        feedback ? `<learner_answer>${answerText(part, input.answer)}</learner_answer>` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const req = { system: TUTOR_SYSTEM_PROMPT, messages: [{ role: 'user' as const, content }], temperature: 0.4, maxOutputTokens: course.language === 'ar' ? 6000 : 3000 };
+      if (feedback) return { task: 'feedback' as const, ...(await ai.generateObject({ userId: owner.id, feature: 'tutor_feedback' }, req, tutorFeedback)) };
+      return { task: 'adapt' as const, ...(await ai.generateObject({ userId: owner.id, feature: 'tutor_adapt' }, req, tutorAdaptation)) };
     },
 
     /* ───── reference documents ───── */
@@ -666,7 +772,25 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     },
   };
 
-  async function setPhase(jobId: string, phase: 'indexing' | 'generating') {
+  /** Up to k chunks from the section's selected ranges nearest to the query, filtered by course in the same SQL. */
+  async function retrieveForSection(userId: string, courseId: string, sectionId: string, query: string, k = 4) {
+    const refs = await sectionRefs(sectionId);
+    if (!refs.length) return [];
+    const [q] = await ai.embed({ userId, feature: 'reference_retrieval' }, [query.slice(0, 4000)], 'query');
+    const inRange = or(...refs.map((r) => and(eq(documentChunks.documentId, r.documentId), between(documentChunks.unit, r.fromUnit, r.toUnit))));
+    const rows = await db.execute<{ content: string }>(sql`
+      with scoped as materialized (
+        select ${documentChunks.content} as content, ${documentChunks.embedding} as embedding
+        from ${documentChunks}
+        where ${documentChunks.courseId} = ${courseId} and ${documentChunks.embeddingModel} = ${ai.embeddingModel()} and ${inRange}
+      )
+      select content from scoped
+      order by embedding operator(extensions.<=>) ${JSON.stringify(must(q))}::extensions.vector
+      limit ${k}`);
+    return rows.rows.map((r) => r.content);
+  }
+
+  async function setPhase(jobId: string, phase: 'indexing' | 'planning' | 'generating' | 'reviewing') {
     await db.update(jobs).set({ phase, updatedAt: new Date() }).where(eq(jobs.id, jobId));
   }
 
@@ -778,6 +902,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           objectives: p.objectives,
           citations: p.citations,
           visuals: p.visuals,
+          usesAnswers: p.usesAnswers,
           expectedAnswer: p.expectedAnswer,
           correctOptionId: p.correctOptionId,
           rubric: p.rubric,
@@ -789,6 +914,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .set({
           title: teacherTitle.trim() || plan.title, // a title the teacher typed wins
           summary: plan.summary,
+          storyline: plan.storyline,
           objectives: plan.objectives,
           durationMinutes: plan.durationMinutes,
           suggestedAssessments: plan.suggestedAssessments,
@@ -806,7 +932,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
 }
 
 /** Citations must reference excerpts that were actually provided; unknown ids are dropped. */
-function toDraft(plan: SectionPlan, grounding: Grounding): SectionDraft {
+/** usesAnswers may only point at earlier interactive questions; anything else is dropped. */
+export function cleanUsesAnswers<P extends { type: string; usesAnswers: number[] }>(parts: P[]): P[] {
+  return parts.map((p, i) => ({ ...p, usesAnswers: [...new Set(p.usesAnswers)].filter((n) => n >= 1 && n <= i && parts[n - 1]?.type === 'interactive_question') }));
+}
+
+function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): SectionDraft {
   const cite = (ids: string[]) => [...new Set(ids.map((id) => grounding.labels.get(id.trim())).filter((x): x is string => !!x))];
   // Only excerpts that were offered as visuals (reference marked "show"), once per part.
   const show = (vs: { excerpt: string; caption: string }[]) => {
@@ -821,7 +952,7 @@ function toDraft(plan: SectionPlan, grounding: Grounding): SectionDraft {
   };
   const parts = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null }));
   const used = new Set(parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
-  return { ...plan, parts, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
+  return { ...plan, parts: cleanUsesAnswers(parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
 }
 
 interface Grounding {
@@ -865,6 +996,9 @@ function sanitizeFileName(name: string) {
 }
 const escapeAttr = (s: string) => s.replace(/[<>"&]/g, '');
 /** Keeps uploaded text from closing or forging the prompt's delimiter tags. */
+/** Learner text cannot open or close the tutor prompt's blocks. */
+const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course)/gi, '‹$1').slice(0, 1000);
+type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback'>;
 const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course)/gi, '‹$1');
 
 /** Copy of a row without its identity/timestamps, for duplication. */

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const promptId = z.enum(['section-system', 'section-user', 'section-grounding-none', 'section-grounding-refs']);
+export const promptId = z.enum(['section-storyline', 'section-system', 'section-user', 'section-grounding-none', 'section-grounding-refs', 'section-review', 'tutor-system']);
 export type PromptId = z.infer<typeof promptId>;
 export const promptKind = z.enum(['system', 'user']);
 export const promptItemView = z.object({

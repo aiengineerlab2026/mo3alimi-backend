@@ -1,0 +1,2 @@
+ALTER TABLE "app"."course_sections" ADD COLUMN "storyline" text DEFAULT '' NOT NULL;--> statement-breakpoint
+ALTER TABLE "app"."teaching_parts" ADD COLUMN "uses_answers" jsonb DEFAULT '[]'::jsonb NOT NULL;

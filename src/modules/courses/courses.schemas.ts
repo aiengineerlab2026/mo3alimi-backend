@@ -150,6 +150,7 @@ export const teacherPartView = z.object({
   allowSkip: z.boolean(),
   attachmentRequired: z.boolean(),
   visuals: z.array(visualView),
+  usesAnswers: z.array(z.number().int()),
   expectedAnswer: z.string().nullable(),
   correctOptionId: z.string().nullable(),
   rubric: z.string().nullable(),
@@ -206,6 +207,10 @@ const genPart = z.object({
     .array(z.object({ excerpt: z.string().max(8), caption: z.string().max(200) }))
     .max(1)
     .describe('At most one excerpt with visual="true" (one page, slide or image) to show on screen while this part is narrated: its id (e.g. "R2") and a short caption. Empty when none fits.'),
+  usesAnswers: z
+    .array(z.number().int().min(1).max(20))
+    .max(4)
+    .describe('1-based indexes of earlier interactive_question parts whose learner answers this part should be adapted to at lesson time. Empty when none.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -229,6 +234,7 @@ export function normalizeSectionPlan(raw: unknown): unknown {
       if (part.objectives == null) part.objectives = [];
       if (part.citations == null) part.citations = [];
       if (part.visuals == null) part.visuals = [];
+      if (part.usesAnswers == null) part.usesAnswers = [];
       if (typeof part.interactionRequired !== 'boolean') part.interactionRequired = QUESTION_TYPES.has(String(part.type));
       if (typeof part.attachmentRequired !== 'boolean') part.attachmentRequired = false;
       if (Array.isArray(part.options) && part.options.length < 2) part.options = null;
@@ -268,8 +274,11 @@ export const sectionPlanSchema = z.preprocess(
           if (!p.question || !p.options || !p.options.some((o) => o.id === p.correctOptionId)) {
             ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'multiple_choice needs question, options and a valid correctOptionId' });
           }
+        } else if (p.type === 'interactive_question') {
+          // Collect-only pause: it asks, the tutor responds; there is no expected answer to score.
+          if (!p.question) ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'interactive_question needs a question' });
         } else if (QUESTION_TYPES.has(p.type) && (!p.question || !p.expectedAnswer)) {
-          ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'question parts need question and expectedAnswer' });
+          ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'scored question parts need question and expectedAnswer' });
         }
       });
     }),
@@ -284,7 +293,9 @@ export const sectionDraftView = z.object({
   durationMinutes: z.number().int(),
   suggestedAssessments: z.array(z.string()),
   // Drafts stored before attachmentRequired existed read as false.
-  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]) })),
+  // Drafts stored before the tutor redesign read with no adaptation links and no storyline.
+  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]) })),
+  storyline: z.string().default(''),
   contextWarning: z.string().nullable(),
   // File names of references marked "show during explanation" that no part uses.
   unusedVisuals: z.array(z.string()).default([]),
@@ -308,3 +319,45 @@ export const putDraftBody = z.preprocess(
     parts: z.array(editPart).min(1).max(20),
   }),
 );
+
+/* ───── Tutor-style generation pipeline ───── */
+
+/** Step 1: the teaching storyline every part follows. */
+export const storylineSchema = z.object({
+  scenario: z.string().min(1).max(1500).describe('The relatable problem or practical scenario that carries the whole section.'),
+  beats: z
+    .array(z.object({ goal: z.string().min(1).max(300), why: z.string().max(300).describe('Why the learner needs this beat at this point.') }))
+    .min(3)
+    .max(14),
+  questions: z.array(z.string().max(300)).max(4).describe('Questions to ask the learner only where the answer changes the explanation. May be empty.'),
+});
+export type Storyline = z.output<typeof storylineSchema>;
+export const storylineText = (s: Storyline) =>
+  [`Scenario: ${s.scenario}`, ...s.beats.map((b, i) => `${i + 1}. ${b.goal} (why: ${b.why})`), ...s.questions.map((q) => `Ask only if useful: ${q}`)].join('\n');
+
+export const REVIEW_KINDS = ['continuity', 'quality', 'question_relevance', 'reference_accuracy', 'audience'] as const;
+/** Step 3: the reviewer's verdict; issues trigger one revision pass. */
+export const reviewSchema = z.object({
+  ok: z.boolean(),
+  issues: z.array(z.object({ part: z.number().int().min(1).max(20), kind: z.enum(REVIEW_KINDS), problem: z.string().max(400), fix: z.string().max(400) })).max(20),
+});
+
+/* ───── Live tutor (teacher preview today; student sessions reuse it) ───── */
+
+export const tutorBody = z.object({
+  /** Which parts the learner is seeing: the draft under review or the saved parts. */
+  source: z.enum(['draft', 'saved']),
+  task: z.enum(['adapt', 'feedback']),
+  /** 0-based index of the current part. */
+  part: z.number().int().min(0).max(19),
+  /** Feedback only: the learner's answer; null = skipped. */
+  answer: text(2000).nullable().default(null),
+  /** Earlier answers in this lesson (0-based part index; null = skipped). */
+  history: z.array(z.object({ part: z.number().int().min(0).max(19), answer: text(1000).nullable() })).max(20).default([]),
+});
+export const tutorAdaptation = z.object({ content: z.string().min(1).max(8000), narration: z.string().min(1).max(6000) });
+export const tutorFeedback = z.object({
+  verdict: z.enum(['correct', 'partial', 'incorrect', 'noted', 'skipped']),
+  feedback: z.string().min(1).max(2000),
+  narration: z.string().min(1).max(4000),
+});
