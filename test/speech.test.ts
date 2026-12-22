@@ -9,9 +9,9 @@ async function setup(speech = fakeSpeech(), env: Record<string, string> = {}) {
   const app = await makeApp(env, [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], inlineJobs(), fakeEmbedder(), speech);
   await createUser('teacher', 'teacher1');
   const t = await login(app, 'teacher1');
-  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'فيزياء', language: 'ar' } })).json<{ id: string }>();
+  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'فيزياء', language: 'ar', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
   const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
-  const say = (text: string, headers = t, id = section.id) => app.inject({ method: 'POST', url: `/api/v1/sections/${id}/speech`, headers, payload: { text } });
+  const say = (text: string, headers: Record<string, string> = t, id = section.id) => app.inject({ method: 'POST', url: `/api/v1/sections/${id}/speech`, headers, payload: { text } });
   return { app, speech, t, course, section, say };
 }
 
@@ -32,7 +32,7 @@ describe('narration speech', () => {
   it('never shares cached audio across courses', async () => {
     const { app, speech, t, say } = await setup();
     await say('نص واحد');
-    const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'ar' } })).json<{ id: string }>();
+    const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'ar', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     const s2 = (await app.inject({ method: 'POST', url: `/api/v1/courses/${other.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'x' } })).json<{ id: string }>();
     expect((await say('نص واحد', t, s2.id)).statusCode).toBe(200);
     expect(speech.calls).toHaveLength(2);

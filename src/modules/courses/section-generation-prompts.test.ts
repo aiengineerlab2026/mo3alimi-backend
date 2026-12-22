@@ -30,7 +30,7 @@ describe('section generation prompt catalog', () => {
       courseTitle: 'Physics',
       courseDescription: 'Mechanics',
       sectionTitle: 'Inertia',
-      targetAudience: 'grade 10',
+      audience: '<audience_profile>\ntarget_audience: grade 10\n</audience_profile>',
       teacherRequest: 'Teach Newton 1',
       groundingPrompt: '<source_mode>general_knowledge (no reference documents attached)</source_mode>',
     });

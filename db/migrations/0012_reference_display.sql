@@ -1,0 +1,1 @@
+ALTER TABLE "app"."section_references" ADD COLUMN "show_during_explanation" boolean DEFAULT false NOT NULL;

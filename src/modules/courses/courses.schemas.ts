@@ -1,3 +1,5 @@
+import { audienceOverride, audienceSettings } from './audience.js';
+import { DOC_KINDS } from './references.js';
 import { z } from 'zod';
 
 export const PART_TYPES = [
@@ -20,14 +22,17 @@ const text = (max: number) => z.string().trim().max(max);
 
 /* ───── Requests ───── */
 
-export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default('') });
-export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional() });
+// New courses must say who they are for; the levels may be left to the AI.
+const courseAudience = audienceSettings.extend({ targetAudience: text(500).min(3) });
+export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional() });
+export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
 /** general = no documents; the other two ground generation in the selected document ranges. */
 export const SOURCE_MODES = ['general', 'references_only', 'references_and_general'] as const;
 
 export const referenceInput = z
-  .object({ documentId: z.uuid(), fromUnit: z.number().int().min(1), toUnit: z.number().int().min(1) })
+  .object({ documentId: z.uuid(), fromUnit: z.number().int().min(1), toUnit: z.number().int().min(1), showDuringExplanation: z.boolean().default(false) })
   .refine((r) => r.fromUnit <= r.toUnit, { error: 'The range start must not be after its end', path: ['toUnit'] });
 const referenceList = z
   .array(referenceInput)
@@ -35,9 +40,12 @@ const referenceList = z
   .refine((refs) => new Set(refs.map((r) => r.documentId)).size === refs.length, { error: 'Each document can be used once per section' });
 export const putReferencesBody = z.object({ references: referenceList, sourceMode: z.enum(SOURCE_MODES).optional() });
 
+// '' inherits the course audience; otherwise a real description.
+const sectionAudience = text(500).refine((s) => s === '' || s.length >= 3, { error: 'Describe the audience in at least 3 characters, or leave it empty to use the course audience' });
 export const createSectionBody = z.object({
   title: text(200).default(''),
-  targetAudience: text(500).min(3),
+  targetAudience: sectionAudience.default(''),
+  audienceOverride: audienceOverride.default({}),
   description: text(6000).default(''),
   references: referenceList.default([]),
   sourceMode: z.enum(SOURCE_MODES).optional(),
@@ -45,7 +53,8 @@ export const createSectionBody = z.object({
 });
 export const updateSectionBody = z.object({
   title: text(200).optional(),
-  targetAudience: text(500).min(3).optional(),
+  targetAudience: sectionAudience.optional(),
+  audienceOverride: audienceOverride.optional(),
   description: text(6000).optional(),
   summary: text(2000).optional(),
 });
@@ -83,6 +92,7 @@ export const courseView = z.object({
   title: z.string(),
   language: lang,
   description: z.string(),
+  audience: audienceSettings,
   status: z.string(),
   sectionCount: z.number().int(),
   createdAt: z.date(),
@@ -95,6 +105,7 @@ export const sectionView = z.object({
   position: z.number().int(),
   title: z.string(),
   targetAudience: z.string(),
+  audienceOverride: audienceOverride,
   description: z.string(),
   sourceMode: z.string(),
   status: z.enum(['draft', 'generating', 'review', 'ready', 'failed']),
@@ -107,10 +118,16 @@ export const sectionView = z.object({
   autoAssessment: z.boolean(),
   contextWarning: z.string().nullable(),
   phase: z.string().nullable().optional(), // generation phase while status = generating
-  references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int() })),
+  references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int(), showDuringExplanation: z.boolean() })),
   partCount: z.number().int(),
   updatedAt: z.date(),
 });
+
+/** A reference page or image shown while a part is narrated. */
+export const partVisual = z.object({ documentId: z.uuid(), unit: z.number().int().min(1), kind: z.enum(DOC_KINDS), caption: z.string().max(200) });
+const storedVisuals = z.array(partVisual).max(4).default([]); // drafts and parts from before visuals read as none
+/** Read view: the file name is filled in by the server from the section's references. */
+const visualView = partVisual.extend({ fileName: z.string().optional() });
 
 /** Teacher view: includes the private grading fields. Student views (later) must use a separate schema without them. */
 export const teacherPartView = z.object({
@@ -132,6 +149,7 @@ export const teacherPartView = z.object({
   maxAttempts: z.number().int(),
   allowSkip: z.boolean(),
   attachmentRequired: z.boolean(),
+  visuals: z.array(visualView),
   expectedAnswer: z.string().nullable(),
   correctOptionId: z.string().nullable(),
   rubric: z.string().nullable(),
@@ -155,7 +173,7 @@ export const documentView = z.object({
   id: z.uuid(),
   courseId: z.uuid(),
   fileName: z.string(),
-  kind: z.enum(['pdf', 'docx', 'pptx', 'txt']),
+  kind: z.enum(DOC_KINDS),
   sizeBytes: z.number().int(),
   status: z.enum(['processing', 'ready', 'failed']),
   errorCode: z.string().nullable(),
@@ -184,6 +202,10 @@ const genPart = z.object({
   incorrectFeedback: z.string().max(2000).nullable(),
   objectives: z.array(z.string().max(300)).max(6),
   citations: z.array(z.string().max(300)).max(10),
+  visuals: z
+    .array(z.object({ excerpt: z.string().max(8), caption: z.string().max(200) }))
+    .max(1)
+    .describe('At most one excerpt with visual="true" (one page, slide or image) to show on screen while this part is narrated: its id (e.g. "R2") and a short caption. Empty when none fits.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -206,6 +228,7 @@ export function normalizeSectionPlan(raw: unknown): unknown {
       for (const k of NULL_PART_KEYS) if (part[k] === undefined || part[k] === '') part[k] = null;
       if (part.objectives == null) part.objectives = [];
       if (part.citations == null) part.citations = [];
+      if (part.visuals == null) part.visuals = [];
       if (typeof part.interactionRequired !== 'boolean') part.interactionRequired = QUESTION_TYPES.has(String(part.type));
       if (typeof part.attachmentRequired !== 'boolean') part.attachmentRequired = false;
       if (Array.isArray(part.options) && part.options.length < 2) part.options = null;
@@ -261,8 +284,10 @@ export const sectionDraftView = z.object({
   durationMinutes: z.number().int(),
   suggestedAssessments: z.array(z.string()),
   // Drafts stored before attachmentRequired existed read as false.
-  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false) })),
+  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]) })),
   contextWarning: z.string().nullable(),
+  // File names of references marked "show during explanation" that no part uses.
+  unusedVisuals: z.array(z.string()).default([]),
 });
 export type SectionDraft = z.output<typeof sectionDraftView>;
 
@@ -272,6 +297,7 @@ const editPart = genPart.extend({
   narration: text(4000).default(''),
   question: text(2000).nullable(),
   options: z.array(optionSchema).max(6).nullable(),
+  visuals: storedVisuals,
 });
 
 /** Teacher edits to an existing draft; empty optional fields are normalised to null. */

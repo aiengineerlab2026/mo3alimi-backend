@@ -26,7 +26,7 @@ async function setup() {
   await createUser('teacher', 'teacher2');
   await createUser('student', 'student1');
   const t = await login(app, 'teacher1');
-  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en' } })).json<{ id: string }>();
+  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
   const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', description: 'Teach inertia with examples.' } })).json<{ id: string }>();
   await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
   await queue.idle();

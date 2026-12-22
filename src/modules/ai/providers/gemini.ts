@@ -26,7 +26,10 @@ export function geminiProvider(apiKey: string, modelId: string): LlmProvider {
     async *stream(req: LlmRequest): AsyncIterable<LlmEvent> {
       const body = {
         systemInstruction: { parts: [{ text: req.system }] },
-        contents: req.messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+        contents: req.messages.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [...(m.images ?? []).map((i) => ({ inlineData: { mimeType: i.mimeType, data: i.data.toString('base64') } })), { text: m.content }],
+        })),
         ...(req.tools?.length
           ? { tools: [{ functionDeclarations: req.tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.parameters })) }] }
           : {}),

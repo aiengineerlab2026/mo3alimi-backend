@@ -1,0 +1,1 @@
+ALTER TABLE "app"."teaching_parts" ADD COLUMN "visuals" jsonb DEFAULT '[]'::jsonb NOT NULL;

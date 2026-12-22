@@ -29,7 +29,14 @@ export function openAiProvider(apiKey: string, modelId: string): LlmProvider {
         stream_options: { include_usage: true },
         max_completion_tokens: req.maxOutputTokens ?? 4096,
         ...(req.temperature === undefined ? {} : { temperature: req.temperature }),
-        messages: [{ role: 'system', content: req.system }, ...req.messages],
+        messages: [
+          { role: 'system', content: req.system },
+          ...req.messages.map((m) =>
+            m.images?.length
+              ? { role: m.role, content: [{ type: 'text', text: m.content }, ...m.images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mimeType};base64,${i.data.toString('base64')}` } }))] }
+              : { role: m.role, content: m.content },
+          ),
+        ],
         ...(req.tools?.length
           ? { tools: req.tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } })) }
           : {}),

@@ -77,7 +77,7 @@ async function setup() {
   await createUser('teacher', 'teacher2');
   await createUser('student', 'student1');
   const t = await login(app, 'teacher1');
-  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en' } })).json<{ id: string }>();
+  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
   const upload = async (headers: Record<string, string>, courseId: string, name: string, body: Buffer) => {
     const res = await app.inject({ method: 'POST', url: `/api/v1/courses/${courseId}/documents`, headers: { ...headers, 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(name) }, payload: body });
     await queue.idle();
@@ -121,7 +121,7 @@ describe('reference documents & grounded generation', () => {
     expect((await app.inject({ method: 'DELETE', url: `/api/v1/documents/${doc.id}`, headers: t2 })).statusCode).toBe(404);
     expect((await app.inject({ url: `/api/v1/courses/${course.id}/documents`, headers: s })).statusCode).toBe(403);
     // same teacher, another course: the document is not visible there
-    const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'en' } })).json<{ id: string }>();
+    const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     const res = await app.inject({ method: 'POST', url: `/api/v1/courses/${other.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: doc.id, fromUnit: 1, toUnit: 1 }] } });
     expect(res.statusCode).toBe(404);
   });

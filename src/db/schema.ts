@@ -187,6 +187,8 @@ export const courses = app
       title: text('title').notNull(),
       language: text('language').notNull(), // ar | en
       description: text('description').notNull().default(''),
+      // Audience and teaching settings (AudienceSettings); sections inherit them. {} on courses created before them.
+      audience: jsonb('audience').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       status: text('status').notNull().default('draft'), // draft | published
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -205,7 +207,9 @@ export const courseSections = app
         .references(() => courses.id, { onDelete: 'cascade' }),
       position: integer('position').notNull(),
       title: text('title').notNull().default(''),
-      targetAudience: text('target_audience').notNull(),
+      targetAudience: text('target_audience').notNull().default(''), // '' inherits the course audience
+      // Section-level AudienceOverride: absent keys inherit the course settings.
+      audienceOverride: jsonb('audience_override').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       description: text('description').notNull().default(''),
       sourceMode: text('source_mode').notNull().default('general'), // reference_only | general
       status: text('status').notNull().default('draft'), // draft | generating | review | ready | failed
@@ -229,6 +233,13 @@ export const courseSections = app
     (t) => [index('course_sections_course_position_idx').on(t.courseId, t.position)],
   )
   .enableRLS();
+
+export interface PartVisual {
+  documentId: string;
+  unit: number; // 1-based page / slide / section; 1 for images
+  kind: 'pdf' | 'docx' | 'pptx' | 'txt' | 'png' | 'jpeg' | 'webp';
+  caption: string;
+}
 
 export interface PartOption {
   id: string;
@@ -265,6 +276,8 @@ export const teachingParts = app
       allowSkip: boolean('allow_skip').notNull().default(true),
       // The student answers with a file (max 1 MB each); enforced when student answers land.
       attachmentRequired: boolean('attachment_required').notNull().default(false),
+      // Reference pages/images shown on screen while this part is narrated (validated against the section's references).
+      visuals: jsonb('visuals').$type<PartVisual[]>().notNull().default(sql`'[]'::jsonb`),
       // Private: never serialized to students.
       expectedAnswer: text('expected_answer'),
       correctOptionId: text('correct_option_id'),
@@ -387,6 +400,8 @@ export const sectionReferences = app
         .references(() => courseDocuments.id, { onDelete: 'cascade' }),
       fromUnit: integer('from_unit').notNull(),
       toUnit: integer('to_unit').notNull(),
+      // Per section: shown to students while the related narration plays. Off = AI knowledge only.
+      showDuringExplanation: boolean('show_during_explanation').notNull().default(false),
       createdAt: createdAt(),
     },
     (t) => [primaryKey({ columns: [t.sectionId, t.documentId] }), index('section_references_document_idx').on(t.documentId)],

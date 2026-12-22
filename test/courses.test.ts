@@ -51,7 +51,7 @@ async function setup(reply: string | (() => string) = JSON.stringify(VALID_PLAN)
 }
 
 async function courseWithSection(app: Awaited<ReturnType<typeof setup>>['app'], t: Record<string, string>, description = 'Teach Newton’s first law with everyday examples.') {
-  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en' } })).json<{ id: string }>();
+  const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
   const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10 students', description } })).json<{ id: string }>();
   return { course, section };
 }
@@ -64,7 +64,7 @@ describe('course builder: authorization', () => {
     await createUser('admin', 'admin1');
     for (const u of ['student1', 'admin1']) {
       const h = await login(app, u);
-      expect((await app.inject({ method: 'POST', url: '/api/v1/courses', headers: h, payload: { title: 'X course', language: 'ar' } })).statusCode).toBe(403);
+      expect((await app.inject({ method: 'POST', url: '/api/v1/courses', headers: h, payload: { title: 'X course', language: 'ar', audience: { targetAudience: 'Grade 10 students' } } })).statusCode).toBe(403);
     }
   });
 
@@ -259,7 +259,7 @@ describe('course builder: sections and generation', () => {
   it('keeps a title the teacher typed when the draft is saved, and sends it to the model', async () => {
     const { app, t, queue, provider } = await setup();
     await activate();
-    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en' } })).json<{ id: string }>();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { title: 'My own title', targetAudience: 'Grade 10', description: 'Teach inertia with examples.' } })).json<{ id: string; title: string }>();
     expect(section.title).toBe('My own title');
     await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
@@ -325,7 +325,7 @@ describe('course builder: sections and generation', () => {
 
   it('paginates courses with a cursor', async () => {
     const { app, t } = await setup();
-    for (let i = 0; i < 3; i++) await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: `Course ${i}`, language: 'ar' } });
+    for (let i = 0; i < 3; i++) await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: `Course ${i}`, language: 'ar', audience: { targetAudience: 'Grade 10 students' } } });
     const p1 = (await app.inject({ method: 'GET', url: '/api/v1/courses?limit=2', headers: t })).json<{ items: unknown[]; nextCursor: string }>();
     expect(p1.items).toHaveLength(2);
     const p2 = (await app.inject({ method: 'GET', url: `/api/v1/courses?limit=2&cursor=${p1.nextCursor}`, headers: t })).json<{ items: unknown[]; nextCursor: null }>();

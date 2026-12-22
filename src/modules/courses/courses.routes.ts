@@ -4,6 +4,7 @@ import { requireUser } from '../../shared/http/access.js';
 import {
   courseView,
   createCourseBody,
+  recommendAudienceBody,
   createPartBody,
   createSectionBody,
   documentView,
@@ -19,13 +20,17 @@ import {
   sectionDraftView,
 } from './courses.schemas.js';
 import type { CoursesService } from './courses.service.js';
-import { MAX_UPLOAD_BYTES } from './references.js';
+import { audienceRecommendation, audienceSettings } from './audience.js';
+import { DOC_KINDS, MAX_UPLOAD_BYTES } from './references.js';
 
 // Course authoring is teacher-only; ownership is enforced per resource in the service (not owned ⇒ 404).
 const teacher = { access: { roles: ['teacher'] as const } };
 const idParam = z.object({ id: z.uuid() });
 const tags = ['courses'];
-const sectionDetail = z.object({ section: sectionView, parts: z.array(teacherPartView), draft: sectionDraftView.nullable() });
+// courseAudience: what the section inherits, so the editor can show it next to the overrides.
+const sectionDetail = z.object({ section: sectionView, parts: z.array(teacherPartView), draft: sectionDraftView.nullable(), courseAudience: audienceSettings });
+const courseUpdateView = courseView.extend({ affectedSections: z.array(z.object({ id: z.uuid(), title: z.string() })) });
+const audienceRecommendationView = audienceRecommendation.extend({ language: z.enum(['ar', 'en']).nullable() });
 
 export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> = async (app, { courses }) => {
   /* courses */
@@ -49,7 +54,13 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ course: courseView, sections: z.array(sectionView) }) } } },
     (req) => courses.getCourse(requireUser(req), req.params.id),
   );
-  app.patch('/courses/:id', { config: teacher, schema: { tags, params: idParam, body: updateCourseBody, response: { 200: courseView } } }, (req) =>
+  // Before a course exists, so not under /courses/:id. AI call: tighter limit than the global one.
+  app.post(
+    '/courses/audience-recommendation',
+    { config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } }, schema: { tags, body: recommendAudienceBody, response: { 200: audienceRecommendationView } } },
+    (req) => courses.recommendAudience(requireUser(req), req.body),
+  );
+  app.patch('/courses/:id', { config: teacher, schema: { tags, params: idParam, body: updateCourseBody, response: { 200: courseUpdateView } } }, (req) =>
     courses.updateCourse(requireUser(req), req.params.id, req.body),
   );
   app.delete('/courses/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
@@ -143,6 +154,35 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
       },
     },
     async (req, reply) => reply.code(202).send(await courses.uploadDocument(requireUser(req), req.params.id, req.headers['x-file-name'], req.body)),
+  );
+  // One page/slide/image of a reference, for the material panel. Teacher-owned only (404 otherwise).
+  const unitParams = z.object({ id: z.uuid(), unit: z.coerce.number().int().min(1).max(1000) });
+  app.get(
+    '/documents/:id/units/:unit',
+    {
+      config: teacher,
+      schema: {
+        tags,
+        params: unitParams,
+        response: { 200: z.object({ kind: z.enum(DOC_KINDS), fileName: z.string(), label: z.string().nullable(), text: z.string(), image: z.boolean() }) },
+      },
+    },
+    (req) => courses.unitView(requireUser(req), req.params.id, req.params.unit),
+  );
+  // Inline for <img>, but locked down: exact image type, nosniff and a sandboxing CSP.
+  app.get(
+    '/documents/:id/units/:unit/image',
+    { config: { ...teacher, rateLimit: { max: 120, timeWindow: '1 minute' } }, schema: { tags, params: unitParams, response: { 200: z.instanceof(Buffer).describe('image/png | image/jpeg | image/webp') } } },
+    async (req, reply) => {
+      const f = await courses.unitImage(requireUser(req), req.params.id, req.params.unit);
+      return reply
+        .type(f.mimeType)
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('content-disposition', 'inline')
+        .header('cache-control', 'private, max-age=3600')
+        .send(f.bytes);
+    },
   );
   app.delete('/documents/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
     await courses.deleteDocument(requireUser(req), req.params.id);

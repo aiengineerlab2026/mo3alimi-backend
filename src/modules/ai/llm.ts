@@ -5,6 +5,8 @@ export type ModelKey = (typeof MODEL_KEYS)[number];
 export interface LlmMessage {
   role: 'user' | 'assistant';
   content: string;
+  /** Untrusted images (already type-checked by magic bytes) sent with a user message. */
+  images?: { mimeType: 'image/png' | 'image/jpeg' | 'image/webp'; data: Buffer }[];
 }
 export interface LlmTool {
   name: string;

@@ -5,6 +5,7 @@ import { assessmentQuestions, assessments, courses, jobs } from '../../db/schema
 import { AppError, must } from '../../shared/http/errors.js';
 import type { JobQueue } from '../../shared/jobs.js';
 import type { AiService } from '../ai/ai.service.js';
+import { AUDIENCE_RULE, audiencePrompt, effectiveAudience, readAudience, readOverride } from '../courses/audience.js';
 import type { CoursesService } from '../courses/courses.service.js';
 import {
   assessmentPlanSchema,
@@ -26,7 +27,8 @@ const SYSTEM_PROMPT = `You are Mo3alimi (معلمي), an expert assessment desig
 
 Rules:
 - Write every question, option and answer in the course language given in <course>.
-- Assess only what the section teaches (in <section_content>), at a level suited to the target audience. Vary difficulty from recall to application.
+- Assess only what the section teaches (in <section_content>), at a level suited to <audience_profile>. Vary difficulty from recall to application within that level.
+${AUDIENCE_RULE}
 - Use only the question types listed in <request>, and produce exactly the requested number of questions.
 - multiple_choice: 3–5 options with short ids ("a", "b", …), exactly one correct, plausible distractors. true_false: options [{"id":"true",…},{"id":"false",…}] with the statement in prompt. For both, expectedAnswer may briefly explain why the answer is right.
 - short_answer and essay: set options and correctOptionId to null; give a model expectedAnswer and a concise grading rubric (criteria and points).
@@ -139,7 +141,7 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
                 content: [
                   `<course language="${course.language}">${course.title}</course>`,
                   `<section title="${section.title.replace(/"/g, '')}">`,
-                  `<target_audience>${section.targetAudience}</target_audience>`,
+                  audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
                   section.objectives.length ? `<objectives>\n${section.objectives.join('\n')}\n</objectives>` : '',
                   `<section_content>\n${content || section.description}\n</section_content>`,
                   '</section>',

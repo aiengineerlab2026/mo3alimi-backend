@@ -27,14 +27,14 @@ const prompt = (gemini: ReturnType<typeof fakeProvider>) => gemini.calls.at(-1) 
 describe('teacher chat catalog', () => {
   it('sends this teacher’s courses and sections to the model, not another teacher’s', async () => {
     const { app, gemini, teacher, other } = await setup();
-    const mine = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: teacher, payload: { title: 'Physics 10', language: 'en', description: 'Mechanics' } })).json<{ id: string }>();
+    const mine = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: teacher, payload: { title: 'Physics 10', language: 'en', description: 'Mechanics', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     await app.inject({
       method: 'POST',
       url: `/api/v1/courses/${mine.id}/sections`,
       headers: teacher,
       payload: { title: 'Inertia', targetAudience: 'Grade 10 students', description: 'Teach inertia with examples.' },
     });
-    await app.inject({ method: 'POST', url: '/api/v1/courses', headers: other, payload: { title: 'Secret chemistry', language: 'en' } });
+    await app.inject({ method: 'POST', url: '/api/v1/courses', headers: other, payload: { title: 'Secret chemistry', language: 'en', audience: { targetAudience: 'Grade 10 students' } } });
 
     const { id } = await chat(app, teacher);
     const req = prompt(gemini);
