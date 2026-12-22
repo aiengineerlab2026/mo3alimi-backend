@@ -1,0 +1,1 @@
+ALTER TABLE "app"."course_sections" ADD COLUMN "draft_plan" jsonb;

@@ -1,0 +1,1 @@
+ALTER TABLE "app"."teaching_parts" ADD COLUMN "attachment_required" boolean DEFAULT false NOT NULL;

@@ -13,19 +13,29 @@ import {
 import type { Env } from './config/env.js';
 import { createDb, dbConfigFromEnv, type Db } from './db/client.js';
 import { createAiService } from './modules/ai/ai.service.js';
-import type { LlmProvider } from './modules/ai/llm.js';
+import type { Embedder, LlmProvider } from './modules/ai/llm.js';
 import { adminRoutes } from './modules/admin/admin.routes.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
 import { chatRoutes } from './modules/chat/chat.routes.js';
+import { assessmentsRoutes } from './modules/assessments/assessments.routes.js';
+import { generateAssessmentBody } from './modules/assessments/assessments.schemas.js';
+import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/assessments.service.js';
+import { coursesRoutes } from './modules/courses/courses.routes.js';
+import { createCoursesService, EXTRACT_JOB, GENERATE_JOB } from './modules/courses/courses.service.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
+import { promptsRoutes } from './modules/prompts/prompts.routes.js';
+import { createPromptsService } from './modules/prompts/prompts.service.js';
 import { enforceRouteAccess } from './shared/http/access.js';
+import { pgBossJobs, type JobQueue } from './shared/jobs.js';
 import { errorHandler, notFoundHandler } from './shared/http/errors.js';
 
 export interface AppDeps {
   db?: Db; // tests inject the test database
   llmProviders?: LlmProvider[]; // tests inject fake providers
+  embedder?: Embedder;
+  jobs?: JobQueue; // tests inject an inline runner
 }
 
 /** Composition root. Does not call ready()/listen() so tests can add routes. */
@@ -68,7 +78,23 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     app.addHook('onClose', () => created.pool.end());
   }
   const auth = createAuthService(db, env, app.log);
-  const ai = createAiService(db, env, deps.llmProviders);
+  const ai = createAiService(db, env, deps.llmProviders, deps.embedder);
+  let queue = deps.jobs;
+  if (!queue) {
+    const boss = pgBossJobs(env.DATABASE_URL, app.log);
+    queue = boss;
+    app.addHook('onClose', () => boss.stop());
+  }
+  // Late-bound: the assessments module depends on courses, and courses asks it for the creation-time assessment.
+  const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
+  const courses = createCoursesService(db, ai, queue, async (owner, sectionId) => {
+    if (!late.assessments) throw new Error('assessments service not ready');
+    return late.assessments.requestGeneration(owner, sectionId, generateAssessmentBody.parse({}), `section-assessment-${sectionId}`);
+  });
+  await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
+  await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
+  const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
+  await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
 
   await app.register(helmet, {
     contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
@@ -98,6 +124,9 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(chatRoutes, { prefix: '/api/v1', db, ai });
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
+  await app.register(coursesRoutes, { prefix: '/api/v1', courses });
+  await app.register(assessmentsRoutes, { prefix: '/api/v1', assessments });
+  await app.register(promptsRoutes, { prefix: '/api/v1', prompts: createPromptsService(db) });
 
   return app;
 }

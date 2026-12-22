@@ -1,0 +1,1 @@
+ALTER TABLE "app"."assessments" ADD COLUMN "generation_spec" jsonb;

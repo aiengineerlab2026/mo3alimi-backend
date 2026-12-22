@@ -1,0 +1,284 @@
+import { z } from 'zod';
+
+export const PART_TYPES = [
+  'introduction',
+  'concept',
+  'worked_example',
+  'illustration',
+  'resource',
+  'interactive_question',
+  'multiple_choice',
+  'open_question',
+  'exercise',
+  'checkpoint',
+  'summary',
+] as const;
+export const QUESTION_TYPES: ReadonlySet<string> = new Set(['interactive_question', 'multiple_choice', 'open_question', 'exercise', 'checkpoint']);
+
+const lang = z.enum(['ar', 'en']);
+const text = (max: number) => z.string().trim().max(max);
+
+/* ───── Requests ───── */
+
+export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default('') });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional() });
+
+/** general = no documents; the other two ground generation in the selected document ranges. */
+export const SOURCE_MODES = ['general', 'references_only', 'references_and_general'] as const;
+
+export const referenceInput = z
+  .object({ documentId: z.uuid(), fromUnit: z.number().int().min(1), toUnit: z.number().int().min(1) })
+  .refine((r) => r.fromUnit <= r.toUnit, { error: 'The range start must not be after its end', path: ['toUnit'] });
+const referenceList = z
+  .array(referenceInput)
+  .max(20)
+  .refine((refs) => new Set(refs.map((r) => r.documentId)).size === refs.length, { error: 'Each document can be used once per section' });
+export const putReferencesBody = z.object({ references: referenceList, sourceMode: z.enum(SOURCE_MODES).optional() });
+
+export const createSectionBody = z.object({
+  title: text(200).default(''),
+  targetAudience: text(500).min(3),
+  description: text(6000).default(''),
+  references: referenceList.default([]),
+  sourceMode: z.enum(SOURCE_MODES).optional(),
+  autoAssessment: z.boolean().default(false),
+});
+export const updateSectionBody = z.object({
+  title: text(200).optional(),
+  targetAudience: text(500).min(3).optional(),
+  description: text(6000).optional(),
+  summary: text(2000).optional(),
+});
+
+export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
+
+const optionSchema = z.object({ id: z.string().regex(/^[a-z0-9]{1,8}$/), text: text(500).min(1) });
+
+/** Editable part fields (teacher). Same shape for create and update; create requires `type`. */
+const partFields = {
+  title: text(200),
+  content: text(8000),
+  narration: text(8000), // Arabic narration carries tashkeel: ~1.8× the letters
+  question: text(2000).nullable(),
+  options: z.array(optionSchema).min(2).max(6).nullable(),
+  interactionRequired: z.boolean(),
+  hint: text(1000).nullable(),
+  correctFeedback: text(1000).nullable(),
+  incorrectFeedback: text(2000).nullable(),
+  expectedAnswer: text(4000).nullable(),
+  correctOptionId: z.string().max(8).nullable(),
+  rubric: text(4000).nullable(),
+  maxAttempts: z.number().int().min(1).max(10),
+  allowSkip: z.boolean(),
+  attachmentRequired: z.boolean(),
+  approved: z.boolean(),
+};
+export const createPartBody = z.object({ type: z.enum(PART_TYPES), position: z.number().int().min(0).optional(), ...z.object(partFields).partial().shape });
+export const updatePartBody = z.object({ type: z.enum(PART_TYPES).optional(), ...z.object(partFields).partial().shape });
+
+/* ───── Responses ───── */
+
+export const courseView = z.object({
+  id: z.uuid(),
+  title: z.string(),
+  language: lang,
+  description: z.string(),
+  status: z.string(),
+  sectionCount: z.number().int(),
+  createdAt: z.date(),
+  updatedAt: z.date(),
+});
+
+export const sectionView = z.object({
+  id: z.uuid(),
+  courseId: z.uuid(),
+  position: z.number().int(),
+  title: z.string(),
+  targetAudience: z.string(),
+  description: z.string(),
+  sourceMode: z.string(),
+  status: z.enum(['draft', 'generating', 'review', 'ready', 'failed']),
+  summary: z.string(),
+  objectives: z.array(z.string()),
+  durationMinutes: z.number().int().nullable(),
+  suggestedAssessments: z.array(z.string()),
+  lastError: z.string().nullable(),
+  needsReview: z.boolean(),
+  autoAssessment: z.boolean(),
+  contextWarning: z.string().nullable(),
+  phase: z.string().nullable().optional(), // generation phase while status = generating
+  references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int() })),
+  partCount: z.number().int(),
+  updatedAt: z.date(),
+});
+
+/** Teacher view: includes the private grading fields. Student views (later) must use a separate schema without them. */
+export const teacherPartView = z.object({
+  id: z.uuid(),
+  sectionId: z.uuid(),
+  position: z.number().int(),
+  type: z.enum(PART_TYPES),
+  title: z.string(),
+  content: z.string(),
+  narration: z.string(),
+  question: z.string().nullable(),
+  options: z.array(optionSchema).nullable(),
+  interactionRequired: z.boolean(),
+  hint: z.string().nullable(),
+  correctFeedback: z.string().nullable(),
+  incorrectFeedback: z.string().nullable(),
+  objectives: z.array(z.string()),
+  citations: z.array(z.string()),
+  maxAttempts: z.number().int(),
+  allowSkip: z.boolean(),
+  attachmentRequired: z.boolean(),
+  expectedAnswer: z.string().nullable(),
+  correctOptionId: z.string().nullable(),
+  rubric: z.string().nullable(),
+  aiGenerated: z.boolean(),
+  approved: z.boolean(),
+  updatedAt: z.date(),
+});
+
+export const jobView = z.object({
+  id: z.uuid(),
+  kind: z.string(),
+  targetId: z.uuid(),
+  status: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']),
+  errorCode: z.string().nullable(),
+  phase: z.string().nullable(),
+  updatedAt: z.date(),
+});
+
+/** Teacher-facing document metadata; extracted text and raw bytes are never returned. */
+export const documentView = z.object({
+  id: z.uuid(),
+  courseId: z.uuid(),
+  fileName: z.string(),
+  kind: z.enum(['pdf', 'docx', 'pptx', 'txt']),
+  sizeBytes: z.number().int(),
+  status: z.enum(['processing', 'ready', 'failed']),
+  errorCode: z.string().nullable(),
+  unitCount: z.number().int(),
+  unitLabels: z.array(z.string()).nullable(),
+  flagged: z.boolean(),
+  createdAt: z.date(),
+});
+
+/* ───── AI output contract (validated before anything is saved) ───── */
+
+const genPart = z.object({
+  type: z.enum(PART_TYPES),
+  title: z.string().min(1).max(200),
+  content: z.string().min(1).max(6000).describe('Student-visible Markdown. No raw HTML.'),
+  narration: z.string().min(1).max(6000).describe('Plain spoken script for text-to-speech: no Markdown, URLs, equations notation or source metadata. Arabic: fully vocalised with tashkeel.'),
+  question: z.string().max(2000).nullable(),
+  options: z.array(optionSchema).min(2).max(6).nullable(),
+  correctOptionId: z.string().max(8).nullable(),
+  expectedAnswer: z.string().max(3000).nullable(),
+  rubric: z.string().max(3000).nullable(),
+  interactionRequired: z.boolean(),
+  attachmentRequired: z.boolean().describe('True only when the student must answer with a file, e.g. a photo of handwritten working or a drawn diagram.'),
+  hint: z.string().max(1000).nullable(),
+  correctFeedback: z.string().max(1000).nullable(),
+  incorrectFeedback: z.string().max(2000).nullable(),
+  objectives: z.array(z.string().max(300)).max(6),
+  citations: z.array(z.string().max(300)).max(10),
+});
+
+const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
+
+function letterId(i: number) {
+  return String.fromCharCode(97 + (i % 26));
+}
+
+/** Fills omitted nulls and turns `"A"` / `"1."` option ids into the stored form. */
+export function normalizeSectionPlan(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const o = { ...(raw as Record<string, unknown>) };
+  if (typeof o.durationMinutes === 'string' && Number.isFinite(Number(o.durationMinutes))) o.durationMinutes = Math.round(Number(o.durationMinutes));
+  else if (typeof o.durationMinutes === 'number' && !Number.isInteger(o.durationMinutes)) o.durationMinutes = Math.round(o.durationMinutes);
+  if (o.suggestedAssessments == null) o.suggestedAssessments = [];
+  if (Array.isArray(o.parts)) {
+    o.parts = o.parts.map((p: unknown) => {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) return p;
+      const part = { ...(p as Record<string, unknown>) };
+      for (const k of NULL_PART_KEYS) if (part[k] === undefined || part[k] === '') part[k] = null;
+      if (part.objectives == null) part.objectives = [];
+      if (part.citations == null) part.citations = [];
+      if (typeof part.interactionRequired !== 'boolean') part.interactionRequired = QUESTION_TYPES.has(String(part.type));
+      if (typeof part.attachmentRequired !== 'boolean') part.attachmentRequired = false;
+      if (Array.isArray(part.options) && part.options.length < 2) part.options = null;
+      if (Array.isArray(part.options)) {
+        part.options = part.options.map((opt: unknown, i: number) => {
+          if (typeof opt === 'string') return { id: letterId(i), text: opt };
+          if (!opt || typeof opt !== 'object' || Array.isArray(opt)) return opt;
+          const o = { ...(opt as Record<string, unknown>) };
+          if (typeof o.id === 'string') o.id = o.id.trim().toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+          return o;
+        });
+      }
+      if (typeof part.correctOptionId === 'string') {
+        part.correctOptionId = part.correctOptionId.trim().toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+      }
+      return part;
+    });
+  }
+  return o;
+}
+
+export const sectionPlanSchema = z.preprocess(
+  normalizeSectionPlan,
+  z
+    .object({
+      title: z.string().min(1).max(200),
+      summary: z.string().min(1).max(2000),
+      objectives: z.array(z.string().min(1).max(300)).min(1).max(8),
+      durationMinutes: z.number().int().min(5).max(240),
+      parts: z.array(genPart).min(3).max(20),
+      suggestedAssessments: z.array(z.string().max(500)).max(6),
+    })
+    .superRefine((plan, ctx) => {
+      // Semantic checks the JSON schema can't express. Failing them makes the output invalid (bounded retry).
+      plan.parts.forEach((p, i) => {
+        if (p.type === 'multiple_choice') {
+          if (!p.question || !p.options || !p.options.some((o) => o.id === p.correctOptionId)) {
+            ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'multiple_choice needs question, options and a valid correctOptionId' });
+          }
+        } else if (QUESTION_TYPES.has(p.type) && (!p.question || !p.expectedAnswer)) {
+          ctx.addIssue({ code: 'custom', path: ['parts', i], message: 'question parts need question and expectedAnswer' });
+        }
+      });
+    }),
+);
+export type SectionPlan = z.output<typeof sectionPlanSchema>;
+
+/** A generated plan awaiting review (teacher-only). Citations are already resolved to source labels. */
+export const sectionDraftView = z.object({
+  title: z.string(),
+  summary: z.string(),
+  objectives: z.array(z.string()),
+  durationMinutes: z.number().int(),
+  suggestedAssessments: z.array(z.string()),
+  // Drafts stored before attachmentRequired existed read as false.
+  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false) })),
+  contextWarning: z.string().nullable(),
+});
+export type SectionDraft = z.output<typeof sectionDraftView>;
+
+const editPart = genPart.extend({
+  title: text(200).min(1),
+  content: text(8000).min(1),
+  narration: text(4000).default(''),
+  question: text(2000).nullable(),
+  options: z.array(optionSchema).max(6).nullable(),
+});
+
+/** Teacher edits to an existing draft; empty optional fields are normalised to null. */
+export const putDraftBody = z.preprocess(
+  normalizeSectionPlan,
+  sectionDraftView.extend({
+    suggestedAssessments: z.array(z.string().max(500)).max(6).default([]),
+    parts: z.array(editPart).min(1).max(20),
+  }),
+);

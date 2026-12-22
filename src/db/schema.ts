@@ -1,6 +1,8 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  customType,
+  primaryKey,
   date,
   index,
   integer,
@@ -170,4 +172,289 @@ export const guestQuota = app
     windowStart: date('window_start').notNull(),
     count: integer('count').notNull().default(0),
   })
+  .enableRLS();
+
+/* ───────────── Course builder ───────────── */
+
+export const courses = app
+  .table(
+    'courses',
+    {
+      id: id(),
+      ownerId: uuid('owner_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      title: text('title').notNull(),
+      language: text('language').notNull(), // ar | en
+      description: text('description').notNull().default(''),
+      status: text('status').notNull().default('draft'), // draft | published
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('courses_owner_created_idx').on(t.ownerId, t.createdAt)],
+  )
+  .enableRLS();
+
+export const courseSections = app
+  .table(
+    'course_sections',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      title: text('title').notNull().default(''),
+      targetAudience: text('target_audience').notNull(),
+      description: text('description').notNull().default(''),
+      sourceMode: text('source_mode').notNull().default('general'), // reference_only | general
+      status: text('status').notNull().default('draft'), // draft | generating | review | ready | failed
+      summary: text('summary').notNull().default(''),
+      objectives: jsonb('objectives').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      durationMinutes: integer('duration_minutes'),
+      suggestedAssessments: jsonb('suggested_assessments').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      lastError: text('last_error'),
+      // References or ranges changed after generation: parts may no longer match their sources.
+      needsReview: boolean('needs_review').notNull().default(false),
+      // AI output awaiting the teacher's review: saved parts are untouched until it is accepted.
+      draftPlan: jsonb('draft_plan').$type<Record<string, unknown> | null>(),
+      // Teacher asked for an AI assessment at creation; queued once the generated parts are saved.
+      autoAssessment: boolean('auto_assessment').notNull().default(false),
+      // Set when the selected ranges exceeded the generation context and were narrowed by retrieval.
+      contextWarning: text('context_warning'),
+      generatedAt: timestamp('generated_at', { withTimezone: true }),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('course_sections_course_position_idx').on(t.courseId, t.position)],
+  )
+  .enableRLS();
+
+export interface PartOption {
+  id: string;
+  text: string;
+}
+
+/**
+ * One interactive step of a section. Student-visible fields and private grading fields
+ * (expected_answer, correct_option_id, rubric) live in separate columns so student-facing
+ * response schemas can never include the private ones by accident.
+ */
+export const teachingParts = app
+  .table(
+    'teaching_parts',
+    {
+      id: id(),
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      type: text('type').notNull(),
+      title: text('title').notNull().default(''),
+      content: text('content').notNull().default(''),
+      narration: text('narration').notNull().default(''),
+      question: text('question'),
+      options: jsonb('options').$type<PartOption[]>(),
+      interactionRequired: boolean('interaction_required').notNull().default(false),
+      hint: text('hint'),
+      correctFeedback: text('correct_feedback'),
+      incorrectFeedback: text('incorrect_feedback'),
+      objectives: jsonb('objectives').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      citations: jsonb('citations').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      maxAttempts: integer('max_attempts').notNull().default(3),
+      allowSkip: boolean('allow_skip').notNull().default(true),
+      // The student answers with a file (max 1 MB each); enforced when student answers land.
+      attachmentRequired: boolean('attachment_required').notNull().default(false),
+      // Private: never serialized to students.
+      expectedAnswer: text('expected_answer'),
+      correctOptionId: text('correct_option_id'),
+      rubric: text('rubric'),
+      aiGenerated: boolean('ai_generated').notNull().default(false),
+      approved: boolean('approved').notNull().default(false),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('teaching_parts_section_position_idx').on(t.sectionId, t.position)],
+  )
+  .enableRLS();
+
+/** Long-running work (generation, ingestion). Executed by pg-boss; this row is the user-visible status. */
+export const jobs = app
+  .table(
+    'jobs',
+    {
+      id: id(),
+      kind: text('kind').notNull(), // section.generate | …
+      ownerId: uuid('owner_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      targetId: uuid('target_id').notNull(),
+      status: text('status').notNull().default('queued'), // queued | running | succeeded | failed | cancelled
+      attempts: integer('attempts').notNull().default(0),
+      errorCode: text('error_code'),
+      phase: text('phase'), // indexing | generating
+      idempotencyKey: text('idempotency_key'),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [
+      index('jobs_target_idx').on(t.targetId, t.createdAt),
+      index('jobs_owner_idx').on(t.ownerId),
+      uniqueIndex('jobs_owner_idempotency_uq').on(t.ownerId, t.idempotencyKey),
+    ],
+  )
+  .enableRLS();
+
+/** pgvector lives in the `extensions` schema (Supabase convention), so the type is schema-qualified. */
+export const EMBEDDING_DIMS = 768;
+const bytea = customType<{ data: Buffer }>({ dataType: () => 'bytea' });
+const vector = customType<{ data: number[]; driverData: string }>({
+  dataType: () => `extensions.vector(${EMBEDDING_DIMS})`,
+  toDriver: (v) => `[${v.join(',')}]`,
+  fromDriver: (v) => JSON.parse(v) as number[],
+});
+
+/**
+ * A teacher's reference file for one course. The raw upload is kept only until extraction
+ * (`content` is cleared afterwards); what remains is the extracted text per unit
+ * (PDF page, PPTX slide, DOCX heading section, TXT paragraph section).
+ */
+export const courseDocuments = app
+  .table(
+    'course_documents',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      uploadedBy: uuid('uploaded_by')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      fileName: text('file_name').notNull(),
+      kind: text('kind').notNull(), // pdf | docx | pptx | txt
+      sizeBytes: integer('size_bytes').notNull(),
+      sha256: text('sha256').notNull(),
+      status: text('status').notNull().default('processing'), // processing | ready | failed
+      errorCode: text('error_code'),
+      unitCount: integer('unit_count').notNull().default(0),
+      unitLabels: jsonb('unit_labels').$type<string[] | null>(),
+      units: jsonb('units').$type<string[]>(),
+      flagged: boolean('flagged').notNull().default(false), // possible prompt-injection text found
+      content: bytea('content'),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('course_documents_course_idx').on(t.courseId, t.createdAt)],
+  )
+  .enableRLS();
+
+/** Embedded chunks. Rows exist only for units inside some section's selected range. */
+export const documentChunks = app
+  .table(
+    'document_chunks',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      documentId: uuid('document_id')
+        .notNull()
+        .references(() => courseDocuments.id, { onDelete: 'cascade' }),
+      unit: integer('unit').notNull(), // 1-based page / slide / section
+      chunkIndex: integer('chunk_index').notNull(),
+      content: text('content').notNull(),
+      embeddingModel: text('embedding_model').notNull(),
+      embedding: vector('embedding').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [
+      uniqueIndex('document_chunks_unit_uq').on(t.documentId, t.embeddingModel, t.unit, t.chunkIndex),
+      index('document_chunks_course_idx').on(t.courseId),
+    ],
+  )
+  .enableRLS();
+
+/** Which documents (and which unit range of each) a section is built from. */
+export const sectionReferences = app
+  .table(
+    'section_references',
+    {
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      documentId: uuid('document_id')
+        .notNull()
+        .references(() => courseDocuments.id, { onDelete: 'cascade' }),
+      fromUnit: integer('from_unit').notNull(),
+      toUnit: integer('to_unit').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.sectionId, t.documentId] }), index('section_references_document_idx').on(t.documentId)],
+  )
+  .enableRLS();
+
+/** A section's assessment. Created by the teacher (manually, or by AI on explicit request); always a draft until published. */
+export const assessments = app
+  .table(
+    'assessments',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      title: text('title').notNull(),
+      instructions: text('instructions').notNull().default(''),
+      source: text('source').notNull(), // manual | ai
+      // What the teacher asked the AI for (count, question types); null for manual assessments.
+      generationSpec: jsonb('generation_spec').$type<{ questionCount: number; types: string[] } | null>(),
+      status: text('status').notNull().default('draft'), // generating | draft | published | failed
+      lastError: text('last_error'),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('assessments_section_idx').on(t.sectionId, t.createdAt), index('assessments_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
+/** Assessment question. Answer key and rubric are private columns, never serialized to students. */
+export const assessmentQuestions = app
+  .table(
+    'assessment_questions',
+    {
+      id: id(),
+      assessmentId: uuid('assessment_id')
+        .notNull()
+        .references(() => assessments.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      type: text('type').notNull(), // multiple_choice | true_false | short_answer | essay
+      prompt: text('prompt').notNull().default(''),
+      options: jsonb('options').$type<PartOption[]>(),
+      points: integer('points').notNull().default(1),
+      // Private.
+      correctOptionId: text('correct_option_id'),
+      expectedAnswer: text('expected_answer'),
+      rubric: text('rubric'),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [      index('assessment_questions_assessment_idx').on(t.assessmentId, t.position)],
+  )
+  .enableRLS();
+
+/** Per-user removals of catalog prompts. Generation still uses the built-in templates. */
+export const promptHides = app
+  .table(
+    'prompt_hides',
+    {
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      promptId: text('prompt_id').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.userId, t.promptId] }), index('prompt_hides_user_idx').on(t.userId)],
+  )
   .enableRLS();

@@ -15,9 +15,13 @@ if (env.NODE_ENV !== 'development') {
 }
 const { db, pool } = createDb(dbConfigFromEnv(env));
 await runMigrations(db);
+const passwordHash = await hashPassword('admin');
 await db
   .insert(users)
-  .values({ username: 'admin', displayName: 'Admin', role: 'admin', passwordHash: await hashPassword('admin'), devSeed: true })
-  .onConflictDoNothing();
+  .values({ username: 'admin', displayName: 'Admin', role: 'admin', passwordHash, devSeed: true })
+  .onConflictDoUpdate({
+    target: users.username,
+    set: { displayName: 'Admin', role: 'admin', passwordHash, disabled: false, mustChangePassword: false, devSeed: true },
+  });
 console.log('Migrated. Dev admin: admin / admin (development only).');
 await pool.end();

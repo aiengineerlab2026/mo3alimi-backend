@@ -4,7 +4,9 @@ import { buildApp, type App } from '../src/app.js';
 import { loadEnv } from '../src/config/env.js';
 import { createDb } from '../src/db/client.js';
 import { users } from '../src/db/schema.js';
-import type { LlmEvent, LlmProvider, ModelKey } from '../src/modules/ai/llm.js';
+import { EMBEDDING_DIMS } from '../src/db/schema.js';
+import type { Embedder, LlmEvent, LlmProvider, ModelKey } from '../src/modules/ai/llm.js';
+import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { hashPassword } from '../src/modules/auth/password.js';
 import { TEST_DATABASE_URL } from './global-setup.js';
 
@@ -14,18 +16,18 @@ afterAll(() => pool.end());
 /** Each test starts from empty tables. */
 export function resetDbBeforeEach() {
   beforeEach(async () => {
-    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota cascade`);
+    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota, app.courses, app.course_sections, app.teaching_parts, app.jobs, app.course_documents, app.document_chunks, app.section_references, app.assessments, app.assessment_questions, app.prompt_hides cascade`);
   });
 }
 
 export const FAKE_SECRET = 'sk-fake-secret-never-exposed';
 
 /** Fake LLM provider: deterministic, offline. Records the last request for assertions. */
-export function fakeProvider(key: ModelKey, opts: { ready?: boolean; reply?: string } = {}) {
+export function fakeProvider(key: ModelKey, opts: { ready?: boolean; reply?: string | (() => string); truncated?: boolean } = {}) {
   const calls: unknown[] = [];
   const provider: LlmProvider & { calls: unknown[] } = {
     key,
-    displayName: key === 'gemini-flash' ? 'Gemini Flash 3.5' : 'GPT Sol',
+    displayName: key === 'gemini-flash' ? 'Gemini Flash 3.8' : 'GPT Sol',
     provider: key === 'gemini-flash' ? 'gemini' : 'openai',
     modelId: opts.ready === false ? '' : `${key}-test-id`,
     calls,
@@ -34,16 +36,42 @@ export function fakeProvider(key: ModelKey, opts: { ready?: boolean; reply?: str
     async *stream(req): AsyncIterable<LlmEvent> {
       calls.push(req);
       await Promise.resolve();
-      yield { type: 'text', text: opts.reply ?? `hello from ${key}` };
-      yield { type: 'done', usage: { inputTokens: 10, outputTokens: 5 } };
+      yield { type: 'text', text: typeof opts.reply === 'function' ? opts.reply() : (opts.reply ?? `hello from ${key}`) };
+      yield { type: 'done', usage: { inputTokens: 10, outputTokens: 5 }, truncated: opts.truncated ?? false };
     },
   };
   return provider;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[]): Promise<App> {
+/** Fake embedder: offline, deterministic (one dominant dimension per distinct word set). Records calls. */
+export function fakeEmbedder() {
+  const calls: { texts: string[]; task: string }[] = [];
+  const vec = (t: string) => {
+    const v = new Array<number>(EMBEDDING_DIMS).fill(0.01);
+    for (const w of t.toLowerCase().split(/\W+/).filter(Boolean)) {
+      let h = 0;
+      for (const ch of w) h = (h * 31 + ch.charCodeAt(0)) % EMBEDDING_DIMS;
+      v[h] = (v[h] ?? 0) + 1;
+    }
+    return v;
+  };
+  const embedder: Embedder & { calls: typeof calls } = {
+    key: 'fake-embedding',
+    modelId: 'fake-embedding-001',
+    calls,
+    status: () => 'ready',
+    embed: async (texts, task) => {
+      calls.push({ texts, task });
+      await Promise.resolve();
+      return texts.map(vec);
+    },
+  };
+  return embedder;
+}
+
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })] });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder });
   await app.ready();
   return app;
 }

@@ -1,0 +1,1 @@
+ALTER TABLE "app"."course_sections" ADD COLUMN "auto_assessment" boolean DEFAULT false NOT NULL;

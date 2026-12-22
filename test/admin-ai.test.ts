@@ -67,7 +67,7 @@ describe('LLM configuration', () => {
 
     const first = sseEvents((await chat(app, teacher)).res.body);
     expect(first.find((e) => e.event === 'delta')?.data.text).toBe('hello from gemini-flash');
-    expect(first.find((e) => e.event === 'done')?.data.model).toBe('Gemini Flash 3.5');
+    expect(first.find((e) => e.event === 'done')?.data.model).toBe('Gemini Flash 3.8');
 
     await app.inject({ method: 'PUT', url: '/api/v1/admin/ai/active-model', headers: admin, payload: { key: 'gpt-sol' } });
     const second = sseEvents((await chat(app, teacher)).res.body);

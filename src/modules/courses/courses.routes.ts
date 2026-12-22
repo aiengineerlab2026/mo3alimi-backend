@@ -1,0 +1,163 @@
+import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
+import { z } from 'zod';
+import { requireUser } from '../../shared/http/access.js';
+import {
+  courseView,
+  createCourseBody,
+  createPartBody,
+  createSectionBody,
+  documentView,
+  jobView,
+  putReferencesBody,
+  reorderBody,
+  sectionView,
+  teacherPartView,
+  updateCourseBody,
+  updatePartBody,
+  updateSectionBody,
+  putDraftBody,
+  sectionDraftView,
+} from './courses.schemas.js';
+import type { CoursesService } from './courses.service.js';
+import { MAX_UPLOAD_BYTES } from './references.js';
+
+// Course authoring is teacher-only; ownership is enforced per resource in the service (not owned ⇒ 404).
+const teacher = { access: { roles: ['teacher'] as const } };
+const idParam = z.object({ id: z.uuid() });
+const tags = ['courses'];
+const sectionDetail = z.object({ section: sectionView, parts: z.array(teacherPartView), draft: sectionDraftView.nullable() });
+
+export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> = async (app, { courses }) => {
+  /* courses */
+  app.get(
+    '/courses',
+    {
+      config: teacher,
+      schema: {
+        tags,
+        querystring: z.object({ limit: z.coerce.number().int().min(1).max(50).default(20), cursor: z.string().max(200).optional() }),
+        response: { 200: z.object({ items: z.array(courseView), nextCursor: z.string().nullable() }) },
+      },
+    },
+    (req) => courses.listCourses(requireUser(req), req.query.limit, req.query.cursor),
+  );
+  app.post('/courses', { config: teacher, schema: { tags, body: createCourseBody, response: { 201: courseView } } }, async (req, reply) =>
+    reply.code(201).send(await courses.createCourse(requireUser(req), req.body)),
+  );
+  app.get(
+    '/courses/:id',
+    { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ course: courseView, sections: z.array(sectionView) }) } } },
+    (req) => courses.getCourse(requireUser(req), req.params.id),
+  );
+  app.patch('/courses/:id', { config: teacher, schema: { tags, params: idParam, body: updateCourseBody, response: { 200: courseView } } }, (req) =>
+    courses.updateCourse(requireUser(req), req.params.id, req.body),
+  );
+  app.delete('/courses/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
+    await courses.deleteCourse(requireUser(req), req.params.id);
+    return reply.code(204).send();
+  });
+
+  /* sections */
+  app.post('/courses/:id/sections', { config: teacher, schema: { tags, params: idParam, body: createSectionBody, response: { 201: sectionView } } }, async (req, reply) =>
+    reply.code(201).send(await courses.createSection(requireUser(req), req.params.id, req.body)),
+  );
+  app.put('/courses/:id/sections/order', { config: teacher, schema: { tags, params: idParam, body: reorderBody } }, async (req, reply) => {
+    await courses.reorderSections(requireUser(req), req.params.id, req.body.ids);
+    return reply.code(204).send();
+  });
+  app.get(
+    '/sections/:id',
+    { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } },
+    (req) => courses.getSection(requireUser(req), req.params.id),
+  );
+  app.patch('/sections/:id', { config: teacher, schema: { tags, params: idParam, body: updateSectionBody, response: { 200: sectionView } } }, (req) =>
+    courses.updateSection(requireUser(req), req.params.id, req.body),
+  );
+  app.delete('/sections/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
+    await courses.deleteSection(requireUser(req), req.params.id);
+    return reply.code(204).send();
+  });
+  app.post('/sections/:id/duplicate', { config: teacher, schema: { tags, params: idParam, response: { 201: sectionView } } }, async (req, reply) =>
+    reply.code(201).send(await courses.duplicateSection(requireUser(req), req.params.id)),
+  );
+  app.post(
+    '/sections/:id/generate',
+    {
+      config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } },
+      schema: { tags, params: idParam, headers: z.object({ 'idempotency-key': z.string().min(8).max(100).optional() }), response: { 202: jobView } },
+    },
+    async (req, reply) => reply.code(202).send(await courses.requestGeneration(requireUser(req), req.params.id, req.headers['idempotency-key'])),
+  );
+  app.post(
+    '/sections/:id/approve',
+    { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } },
+    (req) => courses.approveSection(requireUser(req), req.params.id),
+  );
+
+  app.post('/sections/:id/draft/accept', { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } }, (req) =>
+    courses.acceptDraft(requireUser(req), req.params.id),
+  );
+  app.put('/sections/:id/draft', { config: teacher, schema: { tags, params: idParam, body: putDraftBody, response: { 200: sectionDetail } } }, (req) =>
+    courses.updateDraft(requireUser(req), req.params.id, req.body),
+  );
+  app.post('/sections/:id/draft/discard', { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } }, (req) =>
+    courses.discardDraft(requireUser(req), req.params.id),
+  );
+
+  app.put(
+    '/sections/:id/references',
+    { config: teacher, schema: { tags, params: idParam, body: putReferencesBody, response: { 200: sectionView } } },
+    (req) => courses.setReferences(requireUser(req), req.params.id, req.body),
+  );
+
+  /* reference documents: the raw file is the body (no multipart); only this route raises the body limit */
+  app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer' }, (_req, body, done) => {
+    done(null, body);
+  });
+  app.get(
+    '/courses/:id/documents',
+    { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ items: z.array(documentView) }) } } },
+    async (req) => ({ items: await courses.listDocuments(requireUser(req), req.params.id) }),
+  );
+  app.post(
+    '/courses/:id/documents',
+    {
+      config: { ...teacher, rateLimit: { max: 30, timeWindow: '1 minute' } },
+      bodyLimit: MAX_UPLOAD_BYTES,
+      schema: {
+        tags,
+        params: idParam,
+        headers: z.object({ 'content-type': z.literal('application/octet-stream'), 'x-file-name': z.string().min(1).max(600) }),
+        body: z.instanceof(Buffer),
+        response: { 202: documentView },
+      },
+    },
+    async (req, reply) => reply.code(202).send(await courses.uploadDocument(requireUser(req), req.params.id, req.headers['x-file-name'], req.body)),
+  );
+  app.delete('/documents/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
+    await courses.deleteDocument(requireUser(req), req.params.id);
+    return reply.code(204).send();
+  });
+
+  /* parts */
+  app.post('/sections/:id/parts', { config: teacher, schema: { tags, params: idParam, body: createPartBody, response: { 201: teacherPartView } } }, async (req, reply) =>
+    reply.code(201).send(await courses.createPart(requireUser(req), req.params.id, req.body)),
+  );
+  app.put('/sections/:id/parts/order', { config: teacher, schema: { tags, params: idParam, body: reorderBody } }, async (req, reply) => {
+    await courses.reorderParts(requireUser(req), req.params.id, req.body.ids);
+    return reply.code(204).send();
+  });
+  app.patch('/parts/:id', { config: teacher, schema: { tags, params: idParam, body: updatePartBody, response: { 200: teacherPartView } } }, (req) =>
+    courses.updatePart(requireUser(req), req.params.id, req.body),
+  );
+  app.delete('/parts/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
+    await courses.deletePart(requireUser(req), req.params.id);
+    return reply.code(204).send();
+  });
+  app.post('/parts/:id/duplicate', { config: teacher, schema: { tags, params: idParam, response: { 201: teacherPartView } } }, async (req, reply) =>
+    reply.code(201).send(await courses.duplicatePart(requireUser(req), req.params.id)),
+  );
+
+  /* jobs */
+  app.get('/jobs/:id', { config: teacher, schema: { tags: ['jobs'], params: idParam, response: { 200: jobView } } }, (req) => courses.getJob(requireUser(req), req.params.id));
+};

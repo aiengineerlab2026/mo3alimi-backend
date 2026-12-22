@@ -27,7 +27,7 @@ export interface LlmUsage {
 export type LlmEvent =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; name: string; args: unknown }
-  | { type: 'done'; usage: LlmUsage };
+  | { type: 'done'; usage: LlmUsage; truncated?: boolean }; // truncated: stopped at maxOutputTokens
 
 export type ProviderStatus = 'ready' | 'missing_credentials' | 'missing_model';
 
@@ -58,6 +58,14 @@ export interface LlmProvider {
   /** Calls the provider's model metadata endpoint; throws LlmError when unusable. */
   verify(signal?: AbortSignal): Promise<void>;
   stream(req: LlmRequest): AsyncIterable<LlmEvent>;
+}
+
+/** Embedding model for RAG; configured separately from the chat model (GEMINI_EMBEDDING_MODEL). */
+export interface Embedder {
+  readonly key: string;
+  readonly modelId: string;
+  status(): ProviderStatus;
+  embed(texts: string[], task: 'document' | 'query', signal: AbortSignal): Promise<number[][]>;
 }
 
 /** Maps an HTTP status from a provider to a typed error. Provider bodies are never surfaced (they can echo input). */
