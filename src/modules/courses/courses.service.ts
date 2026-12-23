@@ -40,12 +40,14 @@ import {
   sectionGenerationUserContent,
   TUTOR_SYSTEM_PROMPT,
 } from './section-generation-prompts.js';
-import { bindCues, bindDiagrams, bindFocus, diagramFocusSchema, putDiagramBody, readDiagrams, sectionDiagramSchema, type DiagramFocus, type SectionDiagram } from './diagrams.js';
+import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramFocusSchema, putDiagramBody, readDiagrams, sectionDiagramSchema, type DiagramFocus, type SectionDiagram } from './diagrams.js';
 
 export const GENERATE_JOB = 'section.generate';
 export const EXTRACT_JOB = 'document.extract';
 const CONTEXT_BUDGET_CHARS = 120_000; // ~30k tokens of reference text per generation
 const EXTRACT_TIMEOUT_MS = 90_000;
+/** Section generation runs in a job: its long structured outputs get the job timeout, not the request one. */
+const BACKGROUND = { background: true } as const;
 const notFound = () => new AppError(404, 'NOT_FOUND', 'Resource not found');
 
 type Owner = { id: string };
@@ -509,7 +511,13 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="R${i + 1}">\n${neutralizeTags(t)}\n</excerpt>`).join('\n')}\n</reference_documents>`
           : '',
         `<current_diagram>${JSON.stringify(diagram)}</current_diagram>`,
-        `<parts_using_diagram>\n${live.parts.filter((p) => p.diagramFocus?.diagramId === diagramId).map((p) => p.title).join('\n') || '(none)'}\n</parts_using_diagram>`,
+        // The full teaching content of every part that uses it, so the redraw matches what is actually explained.
+        `<parts_using_diagram>\n${
+          live.parts
+            .filter((p) => p.diagramFocus?.diagramId === diagramId)
+            .map((p) => `<part title="${neutralizeTags(p.title).replace(/"/g, "'")}" highlights="${p.diagramFocus?.nodes.join(',') ?? ''}">\n${neutralizeTags(p.content).slice(0, 2000)}\n</part>`)
+            .join('\n') || '(none)'
+        }\n</parts_using_diagram>`,
       ]
         .filter(Boolean)
         .join('\n');
@@ -655,7 +663,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         // 1. Storyline first, so every part develops one scenario. Best effort: parts can still be written without it.
         await setPhase(job.id, 'planning');
         const storyline = await ai
-          .generateObject(caller, { system: SECTION_STORYLINE_SYSTEM_PROMPT, messages: [{ role: 'user', content: sectionGenerationUserContent(base) }], temperature: 0.5, maxOutputTokens: 3000 }, storylineSchema)
+          .generateObject(caller, { system: SECTION_STORYLINE_SYSTEM_PROMPT, messages: [{ role: 'user', content: sectionGenerationUserContent(base) }], temperature: 0.5, maxOutputTokens: 3000 }, storylineSchema, BACKGROUND)
           .then(storylineText, (e: unknown) => {
             if (!(e instanceof AppError)) throw e;
             return '';
@@ -664,14 +672,14 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         // 2. The parts, written from the storyline.
         await setPhase(job.id, 'generating');
         const content = sectionGenerationUserContent({ ...base, storyline });
-        let plan = await ai.generateObject(caller, { system: SECTION_GENERATION_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.4, maxOutputTokens: planBudget }, sectionPlanSchema);
+        let plan = await ai.generateObject(caller, { system: SECTION_GENERATION_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.4, maxOutputTokens: planBudget }, sectionPlanSchema, BACKGROUND);
 
         // 3. Review for continuity, quality, question relevance and reference accuracy; one revision pass on issues.
         // Best effort: a failed review or revision keeps the draft (the teacher still reviews it).
         await setPhase(job.id, 'reviewing');
         const draftJson = `<draft>\n${JSON.stringify(plan)}\n</draft>`;
         const review = await ai
-          .generateObject(caller, { system: SECTION_REVIEW_SYSTEM_PROMPT, messages: [{ role: 'user', content: `${content}\n${draftJson}` }], temperature: 0, maxOutputTokens: 3000 }, reviewSchema)
+          .generateObject(caller, { system: SECTION_REVIEW_SYSTEM_PROMPT, messages: [{ role: 'user', content: `${content}\n${draftJson}` }], temperature: 0, maxOutputTokens: 3000 }, reviewSchema, BACKGROUND)
           .catch((e: unknown) => {
             if (!(e instanceof AppError)) throw e;
             return null;
@@ -683,6 +691,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
               caller,
               { system: SECTION_GENERATION_SYSTEM_PROMPT, messages: [{ role: 'user', content: `${content}\n${draftJson}\n${issues}\n${SECTION_REVISION_INSTRUCTION}` }], temperature: 0.3, maxOutputTokens: planBudget },
               sectionPlanSchema,
+              BACKGROUND,
             )
             .catch((e: unknown) => {
               if (!(e instanceof AppError)) throw e;
@@ -1134,7 +1143,7 @@ function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): Secti
       return [{ ...at, caption: v.caption.trim() }];
     });
   };
-  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null, material: null }));
+  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null, material: null, diagramFocus: anchorCues(p.diagramFocus, p.content) }));
   const bound = bindDiagrams(plan.diagrams, mapped, { cite, requireChartCitations: true });
   const used = new Set(bound.parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
   return { ...plan, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
@@ -1185,7 +1194,7 @@ const escapeAttr = (s: string) => s.replace(/[<>"&]/g, '');
 const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course|diagram_focus)/gi, '‹$1').slice(0, 1000);
 type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus' | 'material'>;
 export type LearningPart = TutorPart & { visuals: PartVisual[] };
-const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course_outline|course|current_diagram)/gi, '‹$1');
+const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course_outline|course|current_diagram|parts_using_diagram|part)/gi, '‹$1');
 
 /** Copy of a row without its identity/timestamps, for duplication. */
 function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Date }>(row: T): Omit<T, 'id' | 'createdAt' | 'updatedAt'> {

@@ -6,7 +6,7 @@ import { auditLogs, conversations, sessions, users } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { requireUser } from '../../shared/http/access.js';
 import { AppError, must } from '../../shared/http/errors.js';
-import type { AiService } from '../ai/ai.service.js';
+import { VOICE_ENGINES, type AiService } from '../ai/ai.service.js';
 import { MODEL_KEYS } from '../ai/llm.js';
 
 const admin = { access: { roles: ['admin'] as const } };
@@ -18,6 +18,10 @@ const modelView = z.object({
   modelId: z.string().nullable(),
   status: z.enum(['ready', 'missing_credentials', 'missing_model']),
   active: z.boolean(),
+});
+const voiceView = z.object({
+  engine: z.enum(VOICE_ENGINES),
+  gemini: z.object({ status: z.enum(['ready', 'missing_credentials', 'missing_model']), modelId: z.string().nullable(), voice: z.string() }),
 });
 const userView = z.object({
   id: z.uuid(),
@@ -125,6 +129,14 @@ export const adminRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService }> = asy
       schema: { tags: ['admin'], params: z.object({ key: modelKey }), response: { 200: z.object({ key: modelKey, ok: z.boolean(), code: z.string(), testedAt: z.string() }) } },
     },
     async (req) => ai.testModel(req.params.key, requireUser(req).id),
+  );
+
+  app.get('/admin/ai/voice', { config: admin, schema: { tags: ['admin'], response: { 200: voiceView } } }, () => ai.voiceSettings());
+
+  app.put(
+    '/admin/ai/voice',
+    { config: admin, schema: { tags: ['admin'], body: z.object({ engine: z.enum(VOICE_ENGINES) }), response: { 200: voiceView } } },
+    async (req) => ai.setVoiceEngine(req.body.engine, requireUser(req).id),
   );
 
   app.put(

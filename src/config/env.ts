@@ -40,6 +40,8 @@ const schema = z
     OPENAI_API_KEY: z.string().default(''),
     OPENAI_MODEL: z.string().default(''),
     AI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+    // Background jobs (section generation): long structured outputs. Interactive calls keep AI_TIMEOUT_MS.
+    AI_JOB_TIMEOUT_MS: z.coerce.number().int().positive().default(180_000),
     AI_DAILY_TOKENS_PER_USER: z.coerce.number().int().positive().default(300_000),
     // Optional USD prices per 1M tokens for cost estimates, e.g. "gemini-flash:0.3:2.5,gpt-sol:1.25:10".
     AI_PRICING: z.string().default(''),

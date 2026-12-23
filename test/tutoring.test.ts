@@ -12,6 +12,31 @@ const part = (type: string, title: string, extra: object = {}) => ({
   type, title, content: `${title} content`, narration: `${title} narration`, question: null, options: null, correctOptionId: null, expectedAnswer: null,
   rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [], ...extra,
 });
+const INTRO = 'Picture a library. First the docs arrive.\nThen  the index stores them for later.';
+const RAG = {
+  id: 'rag', kind: 'architecture', title: 'RAG',
+  nodes: [{ id: 'docs', label: 'Docs', type: 'input' }, { id: 'index', label: 'Index', type: 'database', group: 'Offline' }, { id: 'llm', label: 'LLM', type: 'model' }],
+  edges: [{ id: 'e1', from: 'docs', to: 'index' }, { id: 'e2', from: 'index', to: 'llm' }],
+};
+const QA = { id: 'qa', kind: 'flowchart', title: 'Questions', nodes: [{ id: 'q', label: 'Question' }, { id: 'a', label: 'Answer' }], edges: [{ id: 'qa1', from: 'q', to: 'a' }] };
+/** With visuals: the intro anchors its highlights by quotes (one exact, one with different spacing/case, one missing). */
+const visualPlan = (prefix: string) => {
+  const p = plan(prefix);
+  return {
+    ...p,
+    diagrams: [RAG, QA],
+    parts: [
+      {
+        ...p.parts[0],
+        content: INTRO,
+        diagramFocus: { diagramId: 'rag', nodes: [], edges: [], cues: [{ quote: 'the docs arrive', nodes: ['docs'] }, { quote: 'then the index stores', nodes: ['index'], edges: ['e1'] }, { quote: 'not in the text', nodes: ['llm'] }] },
+      },
+      // Points at a node that does not exist: no diagram, never an arbitrary highlight.
+      { ...p.parts[1], diagramFocus: { diagramId: 'rag', nodes: ['ghost'], edges: [], cues: [] } },
+      p.parts[2],
+    ],
+  };
+};
 const plan = (prefix: string) => ({
   title: `${prefix} lesson`, summary: `${prefix} summary`, objectives: ['Explain inertia'], durationMinutes: 10,
   parts: [
@@ -24,23 +49,23 @@ type Turn = { reply: string; comprehension: string; nextAction: string; highligh
 const turn = (t: Partial<Turn> = {}) => JSON.stringify({ reply: 'Good thinking!', comprehension: 'partial', nextAction: 'ask', ...t });
 
 type View = {
-  id: string; version: number; status: string; attempts: number; scope: string;
+  id: string; version: number; status: string; attempts: number; scope: string; voice: string;
   syllabus: { id: string; title: string; parts: string[] }[];
   section: { id: string; index: number; count: number };
   part: { index: number; total: number; title: string } | null;
   messages: { role: string; text: string; partIndex: number }[];
 };
 
-async function setup(opts: { sections?: number } = {}) {
+async function setup(opts: { sections?: number; visuals?: boolean } = {}) {
   let tutorReply = turn();
   let plans = 0;
   const provider = fakeProvider('gemini-flash', {
-    reply: (req) => (req.system === TUTOR_CHAT_SYSTEM_PROMPT ? tutorReply : JSON.stringify(plan(['A', 'B', 'C'][plans++ % 3] ?? 'A'))),
+    reply: (req) => (req.system === TUTOR_CHAT_SYSTEM_PROMPT ? tutorReply : JSON.stringify((opts.visuals ? visualPlan : plan)(['A', 'B', 'C'][plans++ % 3] ?? 'A'))),
   });
   const queue = inlineJobs();
   const app = await makeApp({}, [provider, fakeProvider('gpt-sol', { ready: false })], queue, fakeEmbedder());
   await db.insert(llmSettings).values({ id: 1, activeModelKey: 'gemini-flash' });
-  await createUser('teacher', 'teacher1');
+  await createUser('teacher', 'teacher1', { displayName: 'Sara Ahmed' });
   await createUser('teacher', 'teacher2');
   await createUser('student', 'student1');
   const t = await login(app, 'teacher1');
@@ -202,5 +227,64 @@ describe('learning sessions (preview)', () => {
     const prompt = tutorCalls().at(-1)?.messages[0]?.content ?? '';
     expect(prompt).toContain('Momentum carries the bus passengers forward');
     expect(prompt).not.toContain('OTHER-COURSE');
+  });
+
+  it('syncs visuals: quote-anchored part cues, segmented tutor replies, and no stale highlight on the next part', async () => {
+    const { sections, start, send, reply, tutorCalls } = await setup({ visuals: true });
+    type Msg = View['messages'][number] & { highlights: { diagramId: string | null; nodes: string[]; edges: string[]; cues: { at: number; nodes: string[]; edges: string[] }[] } | null };
+    let v = (await start({ sectionId: sections[0], source: 'draft' })).json<View>();
+    // Gemini TTS is configured (fake) and is the default voice.
+    expect(v.voice).toBe('gemini');
+    const intro = v.messages[0] as Msg;
+    // Each cue starts exactly where its explanation does; the cue whose quote is not in the text is dropped.
+    expect(intro.highlights).toEqual({
+      diagramId: 'rag',
+      nodes: ['docs', 'index'],
+      edges: ['e1'],
+      cues: [
+        { at: INTRO.indexOf('the docs arrive'), nodes: ['docs'], edges: [] },
+        { at: INTRO.indexOf('Then  the index'), nodes: ['index'], edges: ['e1'] },
+      ],
+    });
+
+    // A follow-up may switch to a better diagram; each segment maps to its own elements, unknown ids dropped.
+    reply(JSON.stringify({ diagramId: 'qa', comprehension: 'partial', nextAction: 'clarify', segments: [{ text: 'A question goes in.', nodes: ['q', 'ghost'], edges: [] }, { text: 'Then the **answer** comes out.', nodes: ['a'], edges: ['qa1'] }] }));
+    v = (await send(v, { action: 'message', text: 'Where does my question go?' })).json<View>();
+    const answer = v.messages.at(-1) as Msg;
+    expect(answer.text).toBe('A question goes in.\n\nThen the **answer** comes out.');
+    expect(answer.highlights?.diagramId).toBe('qa');
+    expect(answer.highlights?.cues).toEqual([
+      { at: 0, nodes: ['q'], edges: [] },
+      { at: answer.text.indexOf('Then the'), nodes: ['a'], edges: ['qa1'] },
+    ]);
+    // The tutor sees every diagram of the section, with node types, and which one is current.
+    expect(tutorCalls().at(-1)?.messages[0]?.content).toMatch(/<diagram id="rag" kind="architecture" current="true"[\s\S]*node index \[database\][\s\S]*<diagram id="qa"/);
+
+    // An unknown diagram id falls back to the current part's diagram.
+    reply(JSON.stringify({ diagramId: 'nope', comprehension: 'understood', nextAction: 'continue', segments: [{ text: 'Exactly, the index keeps them.', nodes: ['index'], edges: [] }] }));
+    v = (await send(v, { action: 'message', text: 'The index stores the docs' })).json<View>();
+    const [feedback, next] = v.messages.slice(-2) as Msg[];
+    // The feedback stays tied to the part it answers (and its diagram); the next part carries its own material.
+    expect(feedback).toMatchObject({ partIndex: 0, highlights: { diagramId: 'rag', nodes: ['index'] } });
+    expect(next).toMatchObject({ partIndex: 1, highlights: null });
+    expect(v.part).toMatchObject({ index: 1 });
+  });
+
+  it("addresses the learner by first name on screen, while the model only ever sees the {{name}} placeholder", async () => {
+    const { sections, start, send, reply, tutorCalls } = await setup({ visuals: true });
+    type Msg = View['messages'][number] & { highlights: { cues: { at: number }[] } | null };
+    let v = (await start({ sectionId: sections[0], source: 'draft' })).json<View>();
+    reply(JSON.stringify({ diagramId: 'rag', comprehension: 'partial', nextAction: 'ask', segments: [{ text: 'Nice try, {{name}}.', nodes: ['docs'], edges: [] }, { text: 'Where do the docs go next?', nodes: ['index'], edges: [] }] }));
+    v = (await send(v, { action: 'message', text: 'They get stored' })).json<View>();
+    const m = v.messages.at(-1) as Msg;
+    expect(m.text).toBe('Nice try, Sara.\n\nWhere do the docs go next?');
+    // The second highlight still starts exactly at its sentence after the name was filled in.
+    expect(m.highlights?.cues.map((c) => c.at)).toEqual([0, m.text.indexOf('Where')]);
+
+    reply(JSON.stringify({ comprehension: 'partial', nextAction: 'ask', segments: [{ text: 'Think again.', nodes: [], edges: [] }] }));
+    await send(v, { action: 'message', text: 'Into the index' });
+    const sent = JSON.stringify(tutorCalls().at(-1));
+    expect(sent).toContain('Nice try, {{name}}.');
+    expect(sent).not.toContain('Sara');
   });
 });

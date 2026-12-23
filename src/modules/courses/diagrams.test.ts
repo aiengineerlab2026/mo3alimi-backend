@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bindCues, bindDiagrams, diagramText } from './diagrams.js';
+import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramText, sectionDiagramSchema } from './diagrams.js';
 
 const flow = {
   id: 'cycle',
@@ -111,5 +111,46 @@ describe('bindCues', () => {
       diagrams[0] ?? null,
     );
     expect(cues).toEqual([{ at: 0, nodes: ['evap'], edges: ['e1'] }]);
+  });
+});
+
+describe('anchorCues', () => {
+  const text = 'The sun heats the sea.\nWater  Evaporates into the air, then it rains.';
+  const focus = (cues: { at?: number; quote?: string; nodes: string[] }[]) => ({
+    diagramId: 'cycle', nodes: [], edges: [], cues: cues.map((c) => ({ at: c.at ?? -1, edges: [], ...c })),
+  });
+
+  it('places each cue where its quote starts: exact, any case, or different spacing', () => {
+    const out = anchorCues(focus([
+      { quote: 'The sun heats', nodes: ['evap'] },
+      { quote: 'then it RAINS', nodes: ['rain'] },
+      { quote: 'water evaporates into the air', nodes: ['evap'] },
+    ]), text);
+    expect(out?.cues.map((c) => c.at)).toEqual([0, text.indexOf('then it rains'), text.indexOf('Water  Evaporates')]);
+  });
+
+  it('drops cues whose quote is not in the text and quote-less cues without a valid offset', () => {
+    const out = anchorCues(focus([{ quote: 'photosynthesis happens', nodes: ['evap'] }, { nodes: ['rain'] }, { at: 5, nodes: ['rain'] }]), text);
+    expect(out?.cues).toEqual([{ at: 5, nodes: ['rain'], edges: [] }]);
+  });
+});
+
+describe('bindFocus', () => {
+  const d = sectionDiagramSchema.parse(flow);
+
+  it('returns no diagram when the part names nothing on it (no first-nodes fallback)', () => {
+    expect(bindFocus({ diagramId: 'cycle', nodes: ['ghost'], edges: [], cues: [] }, [d])).toBeNull();
+  });
+
+  it('adds the elements its cues highlight, in speaking order', () => {
+    const out = bindFocus({ diagramId: 'cycle', nodes: [], edges: [], cues: [{ at: 9, nodes: ['rain'], edges: ['e1'] }, { at: 0, nodes: ['evap'], edges: [] }] }, [d]);
+    expect(out).toEqual({ diagramId: 'cycle', nodes: ['evap', 'rain'], edges: ['e1'], cues: [{ at: 0, nodes: ['evap'], edges: [] }, { at: 9, nodes: ['rain'], edges: ['e1'] }] });
+  });
+
+  it('keeps semantic node types, icons, groups and the chart type', () => {
+    const typed = sectionDiagramSchema.parse({ ...flow, nodes: [{ id: 'evap', label: 'Evaporation', type: 'process', icon: 'cloud', group: 'Sky' }, { id: 'rain', label: 'Rain', type: 'output' }] });
+    const { diagrams } = bindDiagrams([typed], []);
+    expect(diagrams[0]?.nodes).toMatchObject([{ type: 'process', icon: 'cloud', group: 'Sky' }, { type: 'output', icon: null, group: '' }]);
+    expect(diagrams[0]?.chartType).toBe('bar');
   });
 });

@@ -105,6 +105,8 @@ export const llmSettings = app
   .table('llm_settings', {
   id: integer('id').primaryKey().default(1),
   activeModelKey: text('active_model_key'),
+  /** Lesson narration voice chosen by an admin: 'gemini' (server TTS) or 'browser' (the device's own voice). */
+  voiceEngine: text('voice_engine').notNull().default('gemini'),
   updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   })

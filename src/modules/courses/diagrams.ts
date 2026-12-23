@@ -1,6 +1,11 @@
 import { z } from 'zod';
 
-export const DIAGRAM_KINDS = ['flowchart', 'architecture', 'timeline', 'mindmap', 'chart'] as const;
+export const DIAGRAM_KINDS = ['flowchart', 'architecture', 'timeline', 'mindmap', 'chart', 'comparison', 'decision_tree', 'relationship'] as const;
+/** What a node is, so it is coloured and iconed by meaning rather than by position. */
+export const NODE_TYPES = ['input', 'process', 'database', 'decision', 'output', 'model', 'actor', 'concept', 'note'] as const;
+/** Allowlisted icons (rendered from the app's own icon set; never a URL or markup). */
+export const NODE_ICONS = ['file', 'database', 'cpu', 'brain', 'user', 'search', 'message', 'settings', 'cloud', 'lock', 'book', 'chart', 'check', 'alert', 'clock', 'layers', 'globe', 'code'] as const;
+export const CHART_TYPES = ['bar', 'line', 'area', 'pie'] as const;
 export type DiagramKind = (typeof DIAGRAM_KINDS)[number];
 
 const SLUG = /^[a-z][a-z0-9_]{0,31}$/;
@@ -43,6 +48,9 @@ export const diagramNodeSchema = z.object({
   id: z.string().min(1).max(40),
   label: z.string().min(1).max(80),
   description: z.string().max(400).default(''),
+  type: z.enum(NODE_TYPES).default('process'),
+  icon: z.enum(NODE_ICONS).nullable().default(null),
+  group: z.string().max(40).default('').describe('Optional group, layer or swimlane label shared by related nodes (e.g. "Offline indexing"). Empty when none.'),
 });
 export const diagramEdgeSchema = z.object({
   id: z.string().min(1).max(40),
@@ -67,12 +75,19 @@ export const sectionDiagramSchema = z.object({
   nodes: z.array(diagramNodeSchema).max(24).default([]),
   edges: z.array(diagramEdgeSchema).max(48).default([]),
   series: z.array(chartSeriesSchema).max(6).default([]),
+  chartType: z.enum(CHART_TYPES).default('bar').describe('Charts only: bar to compare categories, line or area for change over an ordered axis (time, size), pie for parts of one whole.'),
   citedExcerpts: z.array(z.string().max(300)).max(10).default([]),
 });
 export type SectionDiagram = z.output<typeof sectionDiagramSchema>;
 
+/**
+ * One narration segment's highlight. The model anchors it with `quote` (an exact phrase from the part's content);
+ * the server turns that into `at` (character offset into the content), which is what is stored and played.
+ * `at` = -1 means not anchored yet; unanchored cues are dropped.
+ */
 export const diagramCueSchema = z.object({
-  at: z.number().int().min(0).max(8000),
+  at: z.number().int().min(-1).max(8000).default(-1),
+  quote: z.string().max(240).optional().describe('An exact phrase copied from "content" where these elements start being explained.'),
   nodes: z.array(z.string().max(40)).max(12).default([]),
   edges: z.array(z.string().max(40)).max(12).default([]),
 });
@@ -101,17 +116,47 @@ export function bindFocus(focus: DiagramFocus | null | undefined, diagrams: Sect
   const nodes = uniq(focus.nodes.filter((id) => nodeSet.has(id)));
   const edges = uniq(focus.edges.filter((id) => edgeSet.has(id)));
   const cues = focus.cues
+    .filter((c) => c.at >= 0)
     .map((c) => ({
       at: c.at,
       nodes: uniq(c.nodes.filter((id) => nodeSet.has(id))),
       edges: uniq(c.edges.filter((id) => edgeSet.has(id))),
     }))
     .filter((c) => c.nodes.length || c.edges.length)
+    .sort((a, b) => a.at - b.at)
     .slice(0, 20);
-  if (!nodes.length && !cues.length) {
-    return { diagramId: d.id, nodes: d.nodes.map((n) => n.id).slice(0, 8), edges, cues: [] };
-  }
-  return { diagramId: d.id, nodes, edges, cues };
+  // The part's elements: what it names, plus whatever its segments highlight.
+  const allNodes = uniq([...nodes, ...cues.flatMap((c) => c.nodes)]);
+  const allEdges = uniq([...edges, ...cues.flatMap((c) => c.edges)]);
+  // Nothing in the diagram matches what the part explains: no diagram (chat only), never an arbitrary highlight.
+  if (!allNodes.length && !allEdges.length && d.kind !== 'chart') return null;
+  return { diagramId: d.id, nodes: allNodes, edges: allEdges, cues };
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Turns each cue's quote into a character offset in `text` (the part's content), so a highlight starts exactly
+ * where its explanation does. Cues whose quote isn't in the text are dropped; quote-less cues keep a valid `at`.
+ */
+export function anchorCues(focus: DiagramFocus | null | undefined, text: string): DiagramFocus | null {
+  if (!focus) return null;
+  const lower = text.toLowerCase();
+  const cues = focus.cues.flatMap((c) => {
+    const q = c.quote?.trim();
+    if (q) {
+      let at = text.indexOf(q);
+      if (at < 0) at = lower.indexOf(q.toLowerCase());
+      if (at < 0) {
+        // Whitespace or line-break differences only: the first few words, any spacing, in the original text.
+        const words = q.split(/\s+/).slice(0, 5);
+        at = words.join(' ').length >= 8 ? text.search(new RegExp(words.map(escapeRe).join('\\s+'), 'i')) : -1;
+      }
+      return at >= 0 ? [{ at, nodes: c.nodes, edges: c.edges }] : [];
+    }
+    return c.at >= 0 && c.at < Math.max(1, text.length) ? [{ at: c.at, nodes: c.nodes, edges: c.edges }] : [];
+  });
+  return { ...focus, cues };
 }
 
 export function bindCues(cues: DiagramCue[] | undefined, diagram: SectionDiagram | null): DiagramCue[] | undefined {
@@ -119,6 +164,7 @@ export function bindCues(cues: DiagramCue[] | undefined, diagram: SectionDiagram
   const nodeSet = new Set(diagram.nodes.map((n) => n.id));
   const edgeSet = new Set(diagram.edges.map((e) => e.id));
   const next = cues
+    .filter((c) => c.at >= 0)
     .map((c) => ({
       at: c.at,
       nodes: uniq(c.nodes.filter((id) => nodeSet.has(id))),
@@ -156,7 +202,7 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
       if (!label) return [];
       const nid = uniqueId(n.id, nodeUsed, `n${j + 1}`);
       nodeMap.set(n.id, nid);
-      return [{ id: nid, label, description: diagramText(n.description, 400) }];
+      return [{ id: nid, label, description: diagramText(n.description, 400), type: n.type, icon: n.icon, group: diagramText(n.group, 40) }];
     });
     nodeMaps.set(id, nodeMap);
     const edgeUsed = new Set<string>();
@@ -197,6 +243,7 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
       nodes,
       edges,
       series,
+      chartType: d.chartType,
       citedExcerpts: cited.slice(0, 10),
     });
   }

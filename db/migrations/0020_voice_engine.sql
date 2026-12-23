@@ -1,0 +1,1 @@
+ALTER TABLE "app"."llm_settings" ADD COLUMN "voice_engine" text DEFAULT 'gemini' NOT NULL;

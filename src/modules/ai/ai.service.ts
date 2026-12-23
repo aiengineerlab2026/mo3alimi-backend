@@ -45,6 +45,9 @@ export interface AiCaller {
   feature: string; // chat | course_builder | grading | tutor | ...
 }
 
+export const VOICE_ENGINES = ['gemini', 'browser'] as const;
+export type VoiceEngine = (typeof VOICE_ENGINES)[number];
+
 export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth) {
   const embedder = embedderOverride ?? geminiEmbedder(env.GEMINI_API_KEY, env.GEMINI_EMBEDDING_MODEL);
   const speech = speechOverride ?? geminiSpeech(env.GEMINI_API_KEY, env.GEMINI_TTS_MODEL, env.GEMINI_TTS_VOICE);
@@ -57,6 +60,11 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
     if (!p) throw new AppError(404, 'NOT_FOUND', 'Unknown model');
     return p;
   };
+
+  async function voiceEngine(): Promise<VoiceEngine> {
+    const [row] = await db.select({ v: llmSettings.voiceEngine }).from(llmSettings).where(eq(llmSettings.id, 1)).limit(1);
+    return row?.v === 'browser' ? 'browser' : 'gemini';
+  }
 
   async function activeKey() {
     const [row] = await db.select().from(llmSettings).where(eq(llmSettings.id, 1)).limit(1);
@@ -103,11 +111,12 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
   }
 
   /** The only path to a provider. Enforces quota, timeout and usage logging. */
-  async function* stream(caller: AiCaller, req: Omit<LlmRequest, 'signal'>, signal?: AbortSignal): AsyncIterable<LlmEvent & { model?: string }> {
+  /** `background`: the call runs in a job, not a request, and gets the longer AI_JOB_TIMEOUT_MS budget. */
+  async function* stream(caller: AiCaller, req: Omit<LlmRequest, 'signal'>, signal?: AbortSignal, opts: { background?: boolean } = {}): AsyncIterable<LlmEvent & { model?: string }> {
     await assertQuota(caller.userId);
     const p = await resolveActive();
     const started = Date.now();
-    const timeout = AbortSignal.timeout(env.AI_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(opts.background ? env.AI_JOB_TIMEOUT_MS : env.AI_TIMEOUT_MS);
     let usage = { inputTokens: 0, outputTokens: 0 };
     try {
       for await (const ev of p.stream({ ...req, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })) {
@@ -148,6 +157,27 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
 
     speechReady: () => speech.status() === 'ready',
 
+    /** What lessons use: Gemini when chosen and configured, else the browser voice (narration never just stops). */
+    async narrationVoice(): Promise<VoiceEngine> {
+      return (await voiceEngine()) === 'gemini' && speech.status() === 'ready' ? 'gemini' : 'browser';
+    },
+
+    /** Admin view: the chosen engine and whether Gemini TTS can actually speak (model id is config, never the key). */
+    async voiceSettings() {
+      return { engine: await voiceEngine(), gemini: { status: speech.status(), modelId: speech.modelId || null, voice: speech.voice } };
+    },
+
+    async setVoiceEngine(engine: VoiceEngine, actorId: string) {
+      if (engine === 'gemini' && speech.status() !== 'ready') throw new AppError(409, 'VOICE_NOT_READY', 'Gemini TTS is not configured on the server');
+      const previous = await voiceEngine();
+      await db
+        .insert(llmSettings)
+        .values({ id: 1, voiceEngine: engine, updatedBy: actorId, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: llmSettings.id, set: { voiceEngine: engine, updatedBy: actorId, updatedAt: new Date() } });
+      await audit(db, { actorId, action: 'ai.voice_engine_changed', targetType: 'voice_engine', targetId: engine, metadata: { previous } });
+      return this.voiceSettings();
+    },
+
     /**
      * Narration audio (WAV). Cached per course: the same text in the same course is synthesised once.
      * The text is spoken, never interpreted: the TTS model has no tools and its output is audio only.
@@ -172,7 +202,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
     },
 
     /** Structured output validated against `schema`; one retry on invalid output, then a safe failure. */
-    async generateObject<T extends z.ZodType>(caller: AiCaller, req: Omit<LlmRequest, 'signal' | 'jsonSchema'>, schema: T): Promise<z.output<T>> {
+    async generateObject<T extends z.ZodType>(caller: AiCaller, req: Omit<LlmRequest, 'signal' | 'jsonSchema'>, schema: T, opts: { background?: boolean } = {}): Promise<z.output<T>> {
       // Providers (Gemini) reject schemas with many bounds as "too many states"; Zod still enforces them below.
       const jsonSchema = relaxSchema(z.toJSONSchema(schema, { target: 'draft-7', unrepresentable: 'any' })) as Record<string, unknown>;
       let truncated = false;
@@ -195,7 +225,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
                     'Return a corrected JSON object that satisfies the schema. Do not wrap it in Markdown.',
                 },
               ];
-        for await (const ev of stream(caller, { ...req, messages, jsonSchema })) {
+        for await (const ev of stream(caller, { ...req, messages, jsonSchema }, undefined, opts)) {
           if (ev.type === 'text') text += ev.text;
           else if (ev.type === 'done') truncated = !!ev.truncated;
         }

@@ -31,14 +31,33 @@ export const turnBody = z
   })
   .refine((b) => b.action !== 'message' || !!b.text, { error: 'A message needs text', path: ['text'] });
 
-/** What the tutor model returns for one turn. Validated before anything is stored or shown. */
-export const tutorTurnOutput = z.object({
-  reply: z.string().min(1).max(4000),
-  comprehension: z.enum(COMPREHENSION),
-  nextAction: z.enum(NEXT_ACTIONS),
-  highlights: z.object({ nodes: ids, edges: ids }).default({ nodes: [], edges: [] }),
-  memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
+const segment = z.object({
+  text: z.string().min(1).max(1500).describe('One short narration segment (one or two sentences, or one short list).'),
+  nodes: ids.describe('Ids of <diagrams> nodes this segment explains; empty when none.'),
+  edges: ids,
 });
+
+/**
+ * What the tutor model returns for one turn. Validated before anything is stored or shown.
+ * The reply comes as narration segments, each mapped to the diagram elements it explains, so highlights follow speech.
+ */
+export const tutorTurnOutput = z.preprocess(
+  // Older single-string replies still validate: one segment with the old highlight.
+  (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    const o = raw as Record<string, unknown>;
+    if (o.segments !== undefined || typeof o.reply !== 'string') return raw;
+    const h = (o.highlights ?? {}) as { nodes?: unknown; edges?: unknown };
+    return { ...o, segments: [{ text: o.reply, nodes: h.nodes ?? [], edges: h.edges ?? [] }] };
+  },
+  z.object({
+    segments: z.array(segment).min(1).max(8),
+    diagramId: z.string().max(40).nullable().default(null).describe('The <diagrams> id that best supports this reply, or null to keep the current material.'),
+    comprehension: z.enum(COMPREHENSION),
+    nextAction: z.enum(NEXT_ACTIONS),
+    memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
+  }),
+);
 export type TutorTurnOutput = z.output<typeof tutorTurnOutput>;
 
 /** Stored per session; merged after every turn, capped so prompts stay small. */
@@ -50,11 +69,15 @@ export const learnerMemory = z.object({
 export type LearnerMemory = z.output<typeof learnerMemory>;
 
 const visual = z.object({ documentId: z.uuid(), unit: z.number().int(), kind: z.string(), caption: z.string() });
-const highlight = z.object({ diagramId: z.string().nullable(), nodes: z.array(z.string()), edges: z.array(z.string()) });
+const cue = z.object({ at: z.number().int(), nodes: z.array(z.string()), edges: z.array(z.string()) });
+/** Diagram elements for a part or message; cues switch them per narration segment (offsets into the message text). */
+const highlight = z.object({ diagramId: z.string().nullable(), nodes: z.array(z.string()), edges: z.array(z.string()), cues: z.array(cue).default([]) });
 
 /** Student-safe: never carries expected answers, correct options, rubrics or upcoming parts. */
 export const sessionView = z.object({
   id: z.uuid(),
+  /** Narration voice for this lesson, as the admin chose it (falls back to the browser when Gemini TTS is unavailable). */
+  voice: z.enum(['gemini', 'browser']),
   kind: z.enum(['preview', 'student']),
   status: z.enum(['active', 'finished']),
   /** section = learn on from here; part = a single-part preview. */

@@ -1,5 +1,5 @@
 import { audienceOverride, audienceSettings } from './audience.js';
-import { diagramCueSchema, diagramFocusSchema, sectionDiagramSchema } from './diagrams.js';
+import { DIAGRAM_KINDS, diagramCueSchema, diagramFocusSchema, sectionDiagramSchema } from './diagrams.js';
 import { DOC_KINDS } from './references.js';
 import { z } from 'zod';
 
@@ -249,7 +249,7 @@ const genPart = z.object({
   diagramFocus: diagramFocusSchema
     .nullable()
     .default(null)
-    .describe('When this part narrates a shared section diagram: that diagram\'s id plus the nodes/edges/cues to highlight. A part may have both this and a visual excerpt (the teacher picks which students see). Null when no diagram fits.'),
+    .describe('When this part explains elements of a shared section diagram: that diagram\'s id, the nodes/edges it explains, and "cues" (one per narration segment, in reading order, each with an exact "quote" from "content" where those elements start being explained). Null when no diagram element is explained in this part: never attach a diagram just to have one.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -374,12 +374,29 @@ export const storylineSchema = z.object({
     .min(3)
     .max(14),
   questions: z.array(z.string().max(300)).max(4).describe('Questions to ask the learner only where the answer changes the explanation. May be empty.'),
+  visuals: z
+    .array(
+      z.object({
+        beats: z.array(z.number().int().min(1).max(14)).min(1).max(14).describe('1-based beats this visual explains (consecutive beats share one visual).'),
+        kind: z.enum(DIAGRAM_KINDS),
+        purpose: z.string().min(1).max(300).describe('What the learner should understand from it.'),
+        elements: z.array(z.string().max(80)).max(12).describe('The few elements it needs, in the order the beats introduce them.'),
+      }),
+    )
+    .max(4)
+    .default([])
+    .describe('Visual plan: only beats that a diagram or chart genuinely helps. Prefer several small focused visuals over one complex one. Empty when none helps.'),
 });
 export type Storyline = z.output<typeof storylineSchema>;
 export const storylineText = (s: Storyline) =>
-  [`Scenario: ${s.scenario}`, ...s.beats.map((b, i) => `${i + 1}. ${b.goal} (why: ${b.why})`), ...s.questions.map((q) => `Ask only if useful: ${q}`)].join('\n');
+  [
+    `Scenario: ${s.scenario}`,
+    ...s.beats.map((b, i) => `${i + 1}. ${b.goal} (why: ${b.why})`),
+    ...s.questions.map((q) => `Ask only if useful: ${q}`),
+    ...s.visuals.map((v) => `Visual for beats ${v.beats.join(', ')}: ${v.kind} — ${v.purpose} (elements, in order: ${v.elements.join('; ') || '-'})`),
+  ].join('\n');
 
-export const REVIEW_KINDS = ['continuity', 'quality', 'question_relevance', 'reference_accuracy', 'audience'] as const;
+export const REVIEW_KINDS = ['continuity', 'quality', 'question_relevance', 'reference_accuracy', 'audience', 'visual_alignment'] as const;
 /** Step 3: the reviewer's verdict; issues trigger one revision pass. */
 export const reviewSchema = z.object({
   ok: z.boolean(),

@@ -1,5 +1,6 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { z } from 'zod';
+import type { SectionDiagram } from '../courses/diagrams.js';
 import type { Db } from '../../db/client.js';
 import { learningMessages, learningSessions } from '../../db/schema.js';
 import { AppError } from '../../shared/http/errors.js';
@@ -8,11 +9,13 @@ import type { CoursesService, LearningPart } from '../courses/courses.service.js
 import { TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
 import { learnerMemory, MAX_ATTEMPTS, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody } from './tutoring.schemas.js';
 
-type Owner = { id: string };
+/** The signed-in user; `displayName` is only used to personalise what is shown, never sent to the model. */
+type Owner = { id: string; displayName?: string };
 type Session = typeof learningSessions.$inferSelect;
 const notFound = () => new AppError(404, 'NOT_FOUND', 'Resource not found');
 type Context = Awaited<ReturnType<CoursesService['learningContext']>>;
-type Highlight = { diagramId: string | null; nodes: string[]; edges: string[] };
+type Cue = { at: number; nodes: string[]; edges: string[] };
+type Highlight = { diagramId: string | null; nodes: string[]; edges: string[]; cues: Cue[] };
 
 const RECENT_MESSAGES = 12;
 const VIEW_MESSAGES = 80;
@@ -37,7 +40,9 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   }
 
   const partMessage = (p: LearningPart) => [p.content.trim(), p.question ? `**${p.question.trim()}**` : ''].filter(Boolean).join('\n\n');
-  const focusOf = (p: LearningPart | undefined): Highlight | null => (p?.diagramFocus ? { diagramId: p.diagramFocus.diagramId, nodes: p.diagramFocus.nodes, edges: p.diagramFocus.edges } : null);
+  // Cue offsets point into the part's content, which opens the part message, so they stay valid there.
+  const focusOf = (p: LearningPart | undefined): Highlight | null =>
+    p?.diagramFocus ? { diagramId: p.diagramFocus.diagramId, nodes: p.diagramFocus.nodes, edges: p.diagramFocus.edges, cues: p.diagramFocus.cues.map(({ at, nodes, edges }) => ({ at, nodes, edges })) } : null;
 
   async function addMessage(s: Pick<Session, 'id' | 'sectionId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; clientTurnId?: string }) {
     await db.insert(learningMessages).values({ sessionId: s.id, sectionId: s.sectionId, partIndex: s.partIndex, role: m.role, text: m.text, highlights: m.highlights ?? null, clientTurnId: m.clientTurnId ?? null });
@@ -56,6 +61,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const p = s.status === 'active' ? c.parts[s.partIndex] : undefined;
     return {
       id: s.id,
+      voice: await ai.narrationVoice(),
       kind: s.kind as 'preview' | 'student',
       status: s.status as 'active' | 'finished',
       scope: s.onlyPart === null ? 'section' : 'part',
@@ -79,7 +85,12 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       attempts: s.attempts,
       maxAttempts: MAX_ATTEMPTS,
       diagrams: c.diagrams,
-      messages: msgs.reverse().map((m) => ({ id: m.id, role: m.role as 'tutor' | 'learner', text: m.text, sectionId: m.sectionId, partIndex: m.partIndex, highlights: (m.highlights as Highlight | null) ?? null, createdAt: m.createdAt })),
+      messages: msgs.reverse().map((m) => {
+        const h = storedHighlight(m.highlights);
+        // Tutor replies say {{name}}; the name is filled in here, for display only (prompts keep the placeholder).
+        const shown = m.role === 'tutor' ? personalize(m.text, h?.cues ?? [], firstName(owner.displayName)) : { text: m.text, cues: h?.cues ?? [] };
+        return { id: m.id, role: m.role as 'tutor' | 'learner', text: shown.text, sectionId: m.sectionId, partIndex: m.partIndex, highlights: h && { ...h, cues: shown.cues }, createdAt: m.createdAt };
+      }),
     };
   }
 
@@ -112,7 +123,6 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const p = must(ctx.parts[s.partIndex]);
     const recent = await db.select().from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(RECENT_MESSAGES);
     const excerpts = await courses.retrieveForCourse(owner, ctx.course.id, `${p.title}\n${text}`.slice(0, 2000));
-    const diagram = p.diagramFocus ? ctx.diagrams.find((d) => d.id === p.diagramFocus?.diagramId) : undefined;
     const prev = ctx.parts[s.partIndex - 1];
     const next = ctx.parts[s.partIndex + 1];
     const brief = (x: LearningPart) => `${neutralize(x.title, 200)}\n${neutralize(x.content, 900)}`;
@@ -141,8 +151,14 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .filter(Boolean)
         .join('\n'),
       next ? `<next_part>\n${brief(next)}\n</next_part>` : '',
-      diagram
-        ? `<diagram id="${diagram.id}" kind="${diagram.kind}">\n${diagram.nodes.map((n) => `node ${n.id}: ${neutralize(n.label, 80)}`).join('\n')}\n${diagram.edges.map((e) => `edge ${e.id}: ${e.from} → ${e.to}${e.label ? ` (${neutralize(e.label, 60)})` : ''}`).join('\n')}\n</diagram>`
+      // Every diagram of the section, so a follow-up can use the one that fits the question best.
+      ctx.diagrams.length
+        ? `<diagrams>\n${ctx.diagrams
+            .map(
+              (d) =>
+                `<diagram id="${d.id}" kind="${d.kind}"${d.id === p.diagramFocus?.diagramId ? ' current="true"' : ''} title="${neutralize(d.title, 120).replace(/"/g, "'")}">\n${d.nodes.map((n) => `node ${n.id} [${n.type}]: ${neutralize(n.label, 80)}${n.description ? ` — ${neutralize(n.description, 160)}` : ''}`).join('\n')}\n${d.edges.map((e) => `edge ${e.id}: ${e.from} → ${e.to}${e.label ? ` (${neutralize(e.label, 60)})` : ''}`).join('\n')}${d.kind === 'chart' ? `\nseries: ${d.series.map((x) => `${neutralize(x.name, 40)}: ${x.points.map((pt) => `${neutralize(pt.label, 40)}=${pt.value}`).join(', ')}`).join(' | ')}` : ''}\n</diagram>`,
+            )
+            .join('\n')}\n</diagrams>${p.diagramFocus ? `\n<current_part_highlights>${p.diagramFocus.nodes.join(', ')}</current_part_highlights>` : ''}`
         : '',
       excerpts.length
         ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="T${i + 1}">\n${t}\n</excerpt>`).join('\n')}\n</reference_documents>\n<source_mode>${ctx.sourceMode === 'references_only' ? 'references_only' : 'references_and_general'}</source_mode>`
@@ -237,12 +253,9 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         tutorTurnOutput,
       );
       const part = must(ctx.parts[s.partIndex]);
-      const diagram = part.diagramFocus ? ctx.diagrams.find((d) => d.id === part.diagramFocus?.diagramId) : undefined;
-      const nodes = new Set(diagram?.nodes.map((n) => n.id));
-      const edges = new Set(diagram?.edges.map((e) => e.id));
-      // Only ids that exist in this part's diagram survive.
-      const highlights = diagram ? { diagramId: diagram.id, nodes: out.highlights.nodes.filter((n) => nodes.has(n)), edges: out.highlights.edges.filter((e) => edges.has(e)) } : null;
-      await addMessage(s, { role: 'tutor', text: out.reply, highlights });
+      const reply = tutorReply(out, ctx.diagrams, part.diagramFocus?.diagramId ?? null);
+      if (!reply.text) throw new AppError(502, 'AI_INVALID_OUTPUT', 'The tutor reply was empty');
+      await addMessage(s, { role: 'tutor', text: reply.text, highlights: reply.highlights });
 
       const moveOn = out.comprehension === 'understood' && out.nextAction === 'continue';
       const reexplained = ['explain', 'clarify', 'repeat', 'prerequisite'].includes(out.nextAction) || input.action === 'again';
@@ -266,6 +279,61 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   };
 }
 export type TutoringService = ReturnType<typeof createTutoringService>;
+
+/** Old rows stored highlights without cues; read them with an empty cue list. */
+function storedHighlight(v: unknown): Highlight | null {
+  if (!v || typeof v !== 'object') return null;
+  const h = v as Partial<Highlight>;
+  return { diagramId: h.diagramId ?? null, nodes: h.nodes ?? [], edges: h.edges ?? [], cues: h.cues ?? [] };
+}
+
+/**
+ * Joins the model's narration segments into the stored message and turns each segment into a cue at its exact
+ * offset, so the highlight changes when speech reaches that segment. The diagram is the one the model picked if it
+ * exists in this section, else the current part's; ids that are not in that diagram are dropped.
+ */
+export function tutorReply(out: z.output<typeof tutorTurnOutput>, diagrams: readonly SectionDiagram[], currentDiagramId: string | null): { text: string; highlights: Highlight | null } {
+  const diagram = diagrams.find((d) => d.id === out.diagramId) ?? diagrams.find((d) => d.id === currentDiagramId);
+  const nodeSet = new Set(diagram?.nodes.map((n) => n.id));
+  const edgeSet = new Set(diagram?.edges.map((e) => e.id));
+  let text = '';
+  const cues: Cue[] = [];
+  for (const seg of out.segments) {
+    const t = seg.text.trim();
+    if (!t) continue;
+    if (text) text += '\n\n';
+    cues.push({ at: text.length, nodes: [...new Set(seg.nodes.filter((n) => nodeSet.has(n)))], edges: [...new Set(seg.edges.filter((e) => edgeSet.has(e)))] });
+    text += t;
+  }
+  if (!diagram) return { text, highlights: null };
+  const nodes = [...new Set(cues.flatMap((c) => c.nodes))];
+  const edges = [...new Set(cues.flatMap((c) => c.edges))];
+  // A reply that names no element keeps the material in view without pretending to point at something.
+  return { text, highlights: { diagramId: diagram.id, nodes, edges, cues: nodes.length || edges.length ? cues : [] } };
+}
+
+const NAME = '{{name}}';
+
+/** First word of the display name, without Markdown characters, so it reads naturally and renders as plain text. */
+export function firstName(displayName: string | undefined) {
+  return (displayName ?? '').replace(/[*_`#[\]<>{}|\\]/g, '').trim().split(/\s+/)[0]?.slice(0, 30) ?? '';
+}
+
+/**
+ * Replaces the {{name}} placeholder with the learner's name and moves cue offsets that come after it, so highlights
+ * still start at their segment. Without a name the placeholder (and the comma or "يا" before it) is dropped.
+ */
+export function personalize(text: string, cues: readonly Cue[], name: string): { text: string; cues: Cue[] } {
+  if (!text.includes(NAME)) return { text, cues: [...cues] };
+  const re = name ? /\{\{name\}\}/g : /(?:,\s*|\s*يا\s+|\s+)?\{\{name\}\}/g;
+  const shifts: { at: number; delta: number }[] = [];
+  const out = text.replace(re, (match: string, offset: number) => {
+    shifts.push({ at: offset, delta: name.length - match.length });
+    return name;
+  });
+  const moved = cues.map((c) => ({ ...c, at: c.at + shifts.filter((s) => s.at < c.at).reduce((sum, s) => sum + s.delta, 0) }));
+  return { text: out, cues: moved };
+}
 
 function must<T>(v: T | undefined): T {
   if (v === undefined) throw new Error('unreachable: missing row');

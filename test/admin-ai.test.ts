@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { aiUsage } from '../src/db/schema.js';
-import { FAKE_SECRET, createUser, db, fakeProvider, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
+import { eq } from 'drizzle-orm';
+import { aiUsage, auditLogs } from '../src/db/schema.js';
+import { FAKE_SECRET, createUser, db, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
 
 resetDbBeforeEach();
 
@@ -24,8 +25,8 @@ describe('admin restrictions', () => {
   it('denies teachers and students every admin endpoint', async () => {
     const { app, teacher, student } = await setup();
     for (const headers of [teacher, student]) {
-      for (const [method, url] of [['GET', '/api/v1/admin/users'], ['GET', '/api/v1/admin/ai/models'], ['PUT', '/api/v1/admin/ai/active-model'], ['GET', '/api/v1/admin/audit-logs']] as const) {
-        expect((await app.inject({ method, url, headers, payload: { key: 'gemini-flash' } })).statusCode).toBe(403);
+      for (const [method, url] of [['GET', '/api/v1/admin/users'], ['GET', '/api/v1/admin/ai/models'], ['PUT', '/api/v1/admin/ai/active-model'], ['GET', '/api/v1/admin/audit-logs'], ['GET', '/api/v1/admin/ai/voice'], ['PUT', '/api/v1/admin/ai/voice']] as const) {
+        expect((await app.inject({ method, url, headers, payload: { key: 'gemini-flash', engine: 'browser' } })).statusCode).toBe(403);
       }
     }
     await app.close();
@@ -119,6 +120,27 @@ describe('conversation isolation', () => {
     expect(list.json().items).toEqual([]);
     const own = await app.inject({ url: `/api/v1/conversations/${id}/messages`, headers: teacher });
     expect(own.json<{ items: { role: string }[] }>().items.map((m) => m.role)).toEqual(['user', 'assistant']);
+    await app.close();
+  });
+
+  it('lets an admin pick the narration voice: Gemini TTS by default, browser on request, audit-logged', async () => {
+    const { app, admin } = await setup();
+    const voice = () => app.inject({ method: 'GET', url: '/api/v1/admin/ai/voice', headers: admin });
+    expect((await voice()).json()).toMatchObject({ engine: 'gemini', gemini: { status: 'ready' } });
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/admin/ai/voice', headers: admin, payload: { engine: 'browser' } });
+    expect(res.json()).toMatchObject({ engine: 'browser' });
+    expect((await voice()).json<{ engine: string }>().engine).toBe('browser');
+    expect(await db.select().from(auditLogs).where(eq(auditLogs.action, 'ai.voice_engine_changed'))).toHaveLength(1);
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/admin/ai/voice', headers: admin, payload: { engine: 'robot' } })).statusCode).toBe(400);
+    expect(JSON.stringify((await voice()).json())).not.toContain(FAKE_SECRET);
+    await app.close();
+  });
+
+  it('refuses Gemini TTS when the server has no TTS model configured', async () => {
+    await createUser('admin', 'root');
+    const app = await makeApp({}, undefined, undefined, undefined, fakeSpeech({ ready: false }));
+    const admin = await login(app, 'root');
+    expect((await app.inject({ method: 'PUT', url: '/api/v1/admin/ai/voice', headers: admin, payload: { engine: 'gemini' } })).statusCode).toBe(409);
     await app.close();
   });
 });

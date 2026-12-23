@@ -103,6 +103,33 @@ describe('course builder: authorization', () => {
 });
 
 describe('course builder: sections and generation', () => {
+  it('gives background generation the job timeout, not the shorter request timeout', async () => {
+    // Every call takes longer than AI_TIMEOUT_MS (long section drafts did: 50s+ against 60s) but well within the job budget.
+    const base = fakeProvider('gemini-flash', { reply: JSON.stringify(VALID_PLAN) });
+    const slow = {
+      ...base,
+      async *stream(req: LlmRequest) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 150);
+          req.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          });
+        });
+        yield* base.stream(req);
+      },
+    };
+    const queue = inlineJobs();
+    const app = await makeApp({ AI_TIMEOUT_MS: '50', AI_JOB_TIMEOUT_MS: '5000' }, [slow, fakeProvider('gpt-sol', { ready: false })], queue);
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    await activate();
+    const { section } = await courseWithSection(app, t);
+    const job = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t })).json<{ id: string }>();
+    await queue.idle();
+    expect((await app.inject({ method: 'GET', url: `/api/v1/jobs/${job.id}`, headers: t })).json<{ status: string }>().status).toBe('succeeded');
+  });
+
   it('generates a draft for review and saves parts only when the teacher accepts it', async () => {
     const { app, t, queue, provider } = await setup();
     await activate();
