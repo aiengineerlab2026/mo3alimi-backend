@@ -228,6 +228,8 @@ export const courseSections = app
       contextWarning: text('context_warning'),
       // The teaching storyline the parts were written from; context for the live tutor.
       storyline: text('storyline').notNull().default(''),
+      // Interactive diagrams shared by several teaching parts (structured JSON, never HTML).
+      diagrams: jsonb('diagrams').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -282,6 +284,8 @@ export const teachingParts = app
       visuals: jsonb('visuals').$type<PartVisual[]>().notNull().default(sql`'[]'::jsonb`),
       // 1-based indexes of earlier questions whose answers the tutor adapts this part to at lesson time.
       usesAnswers: jsonb('uses_answers').$type<number[]>().notNull().default(sql`'[]'::jsonb`),
+      // Which shared section diagram (and nodes/edges) this part narrates; null when it has none.
+      diagramFocus: jsonb('diagram_focus').$type<Record<string, unknown> | null>(),
       // Private: never serialized to students.
       expectedAnswer: text('expected_answer'),
       correctOptionId: text('correct_option_id'),

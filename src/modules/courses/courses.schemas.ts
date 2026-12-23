@@ -1,4 +1,5 @@
 import { audienceOverride, audienceSettings } from './audience.js';
+import { diagramCueSchema, diagramFocusSchema, sectionDiagramSchema } from './diagrams.js';
 import { DOC_KINDS } from './references.js';
 import { z } from 'zod';
 
@@ -19,6 +20,31 @@ export const QUESTION_TYPES: ReadonlySet<string> = new Set(['interactive_questio
 
 const lang = z.enum(['ar', 'en']);
 const text = (max: number) => z.string().trim().max(max);
+
+/** Box drawing, block elements, geometric shapes (▼ ■ ▶ ◆) and the Unicode geometric-shapes supplement. */
+const GEOMETRIC = /[\u2500-\u25FF\u{1F532}-\u{1F53D}\u{1F780}-\u{1F7FF}\u2023]/gu;
+const PART_TEXT = ['title', 'content', 'narration', 'question', 'hint', 'correctFeedback', 'incorrectFeedback', 'expectedAnswer', 'rubric'] as const;
+
+/** Drops decorative geometry from lesson text. Markdown lists and punctuation stay. */
+export function stripGeometricShapes(s: string) {
+  return s.replace(GEOMETRIC, '').replace(/[^\S\n]{2,}/g, ' ').replace(/^[^\S\n]+|[^\S\n]+$/gm, '');
+}
+
+function stripPartGeometry(part: Record<string, unknown>) {
+  for (const k of PART_TEXT) {
+    if (typeof part[k] === 'string') part[k] = stripGeometricShapes(part[k]);
+  }
+  if (Array.isArray(part.objectives)) part.objectives = part.objectives.map((s: unknown) => (typeof s === 'string' ? stripGeometricShapes(s) : s));
+  if (Array.isArray(part.options)) {
+    part.options = part.options.map((opt: unknown) => {
+      if (!opt || typeof opt !== 'object' || Array.isArray(opt)) return opt;
+      const o: Record<string, unknown> = { ...(opt as Record<string, unknown>) };
+      if (typeof o.text === 'string') o.text = stripGeometricShapes(o.text);
+      return o;
+    });
+  }
+  return part;
+}
 
 /* ───── Requests ───── */
 
@@ -61,7 +87,7 @@ export const updateSectionBody = z.object({
 
 export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
 
-const optionSchema = z.object({ id: z.string().regex(/^[a-z0-9]{1,8}$/), text: text(500).min(1) });
+const optionSchema = z.object({ id: z.string().regex(/^[a-z0-9]{1,8}$/), text: text(500).min(1).overwrite(stripGeometricShapes) });
 
 /** Editable part fields (teacher). Same shape for create and update; create requires `type`. */
 const partFields = {
@@ -81,9 +107,11 @@ const partFields = {
   allowSkip: z.boolean(),
   attachmentRequired: z.boolean(),
   approved: z.boolean(),
+  diagramFocus: diagramFocusSchema.nullable(),
 };
-export const createPartBody = z.object({ type: z.enum(PART_TYPES), position: z.number().int().min(0).optional(), ...z.object(partFields).partial().shape });
-export const updatePartBody = z.object({ type: z.enum(PART_TYPES).optional(), ...z.object(partFields).partial().shape });
+const asPartRecord = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? stripPartGeometry({ ...(raw as Record<string, unknown>) }) : raw);
+export const createPartBody = z.preprocess(asPartRecord, z.object({ type: z.enum(PART_TYPES), position: z.number().int().min(0).optional(), ...z.object(partFields).partial().shape }));
+export const updatePartBody = z.preprocess(asPartRecord, z.object({ type: z.enum(PART_TYPES).optional(), ...z.object(partFields).partial().shape }));
 
 /* ───── Responses ───── */
 
@@ -135,10 +163,10 @@ export const teacherPartView = z.object({
   sectionId: z.uuid(),
   position: z.number().int(),
   type: z.enum(PART_TYPES),
-  title: z.string(),
-  content: z.string(),
-  narration: z.string(),
-  question: z.string().nullable(),
+  title: z.string().overwrite(stripGeometricShapes),
+  content: z.string().overwrite(stripGeometricShapes),
+  narration: z.string().overwrite(stripGeometricShapes),
+  question: z.string().overwrite(stripGeometricShapes).nullable(),
   options: z.array(optionSchema).nullable(),
   interactionRequired: z.boolean(),
   hint: z.string().nullable(),
@@ -151,6 +179,7 @@ export const teacherPartView = z.object({
   attachmentRequired: z.boolean(),
   visuals: z.array(visualView),
   usesAnswers: z.array(z.number().int()),
+  diagramFocus: diagramFocusSchema.nullable().default(null),
   expectedAnswer: z.string().nullable(),
   correctOptionId: z.string().nullable(),
   rubric: z.string().nullable(),
@@ -188,10 +217,10 @@ export const documentView = z.object({
 
 const genPart = z.object({
   type: z.enum(PART_TYPES),
-  title: z.string().min(1).max(200),
-  content: z.string().min(1).max(6000).describe('Student-visible Markdown. No raw HTML.'),
-  narration: z.string().min(1).max(6000).describe('Plain spoken script for text-to-speech: no Markdown, URLs, equations notation or source metadata. Arabic: fully vocalised with tashkeel.'),
-  question: z.string().max(2000).nullable(),
+  title: z.string().min(1).max(200).overwrite(stripGeometricShapes),
+  content: z.string().min(1).max(6000).overwrite(stripGeometricShapes).describe('Student-visible Markdown. No raw HTML.'),
+  narration: z.string().min(1).max(6000).overwrite(stripGeometricShapes).describe('Plain spoken script for text-to-speech: no Markdown, URLs, equations notation or source metadata. Arabic: fully vocalised with tashkeel.'),
+  question: z.string().max(2000).overwrite(stripGeometricShapes).nullable(),
   options: z.array(optionSchema).min(2).max(6).nullable(),
   correctOptionId: z.string().max(8).nullable(),
   expectedAnswer: z.string().max(3000).nullable(),
@@ -211,6 +240,10 @@ const genPart = z.object({
     .array(z.number().int().min(1).max(20))
     .max(4)
     .describe('1-based indexes of earlier interactive_question parts whose learner answers this part should be adapted to at lesson time. Empty when none.'),
+  diagramFocus: diagramFocusSchema
+    .nullable()
+    .default(null)
+    .describe('When this part narrates a shared section diagram: that diagram\'s id plus the nodes/edges/cues to highlight. Null when the part uses a reference visual or no visual.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -223,18 +256,20 @@ function letterId(i: number) {
 export function normalizeSectionPlan(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const o = { ...(raw as Record<string, unknown>) };
+  if (o.diagrams == null) o.diagrams = [];
   if (typeof o.durationMinutes === 'string' && Number.isFinite(Number(o.durationMinutes))) o.durationMinutes = Math.round(Number(o.durationMinutes));
   else if (typeof o.durationMinutes === 'number' && !Number.isInteger(o.durationMinutes)) o.durationMinutes = Math.round(o.durationMinutes);
   if (o.suggestedAssessments == null) o.suggestedAssessments = [];
   if (Array.isArray(o.parts)) {
     o.parts = o.parts.map((p: unknown) => {
       if (!p || typeof p !== 'object' || Array.isArray(p)) return p;
-      const part = { ...(p as Record<string, unknown>) };
+      const part = stripPartGeometry({ ...(p as Record<string, unknown>) });
       for (const k of NULL_PART_KEYS) if (part[k] === undefined || part[k] === '') part[k] = null;
       if (part.objectives == null) part.objectives = [];
       if (part.citations == null) part.citations = [];
       if (part.visuals == null) part.visuals = [];
       if (part.usesAnswers == null) part.usesAnswers = [];
+      if (part.diagramFocus === undefined) part.diagramFocus = null;
       if (typeof part.interactionRequired !== 'boolean') part.interactionRequired = QUESTION_TYPES.has(String(part.type));
       if (typeof part.attachmentRequired !== 'boolean') part.attachmentRequired = false;
       if (Array.isArray(part.options) && part.options.length < 2) part.options = null;
@@ -265,6 +300,7 @@ export const sectionPlanSchema = z.preprocess(
       objectives: z.array(z.string().min(1).max(300)).min(1).max(8),
       durationMinutes: z.number().int().min(5).max(240),
       parts: z.array(genPart).min(3).max(20),
+      diagrams: z.array(sectionDiagramSchema).max(6).default([]),
       suggestedAssessments: z.array(z.string().max(500)).max(6),
     })
     .superRefine((plan, ctx) => {
@@ -294,7 +330,8 @@ export const sectionDraftView = z.object({
   suggestedAssessments: z.array(z.string()),
   // Drafts stored before attachmentRequired existed read as false.
   // Drafts stored before the tutor redesign read with no adaptation links and no storyline.
-  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]) })),
+  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null) })),
+  diagrams: z.array(sectionDiagramSchema).max(6).default([]),
   storyline: z.string().default(''),
   contextWarning: z.string().nullable(),
   // File names of references marked "show during explanation" that no part uses.
@@ -355,9 +392,14 @@ export const tutorBody = z.object({
   /** Earlier answers in this lesson (0-based part index; null = skipped). */
   history: z.array(z.object({ part: z.number().int().min(0).max(19), answer: text(1000).nullable() })).max(20).default([]),
 });
-export const tutorAdaptation = z.object({ content: z.string().min(1).max(8000), narration: z.string().min(1).max(6000) });
+const lessonText = (max: number) => z.string().min(1).max(max).overwrite(stripGeometricShapes);
+export const tutorAdaptation = z.object({
+  content: lessonText(8000),
+  narration: lessonText(6000),
+  cues: z.array(diagramCueSchema).max(20).optional(),
+});
 export const tutorFeedback = z.object({
   verdict: z.enum(['correct', 'partial', 'incorrect', 'noted', 'skipped']),
-  feedback: z.string().min(1).max(2000),
-  narration: z.string().min(1).max(4000),
+  feedback: lessonText(2000),
+  narration: lessonText(4000),
 });

@@ -31,6 +31,7 @@ import { AUDIENCE_RECOMMENDATION_SYSTEM, audiencePrompt, audienceRecommendation,
 import { unpdfRender } from './render.js';
 import { chunkText, detectKind, extractUnits, IMAGE_MIME, IMAGE_READING_SYSTEM, imageReading, isImage, looksLikeInjection, MAX_DOCUMENTS_PER_COURSE, MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES, type DocKind } from './references.js';
 import {
+  DIAGRAM_REGENERATE_SYSTEM_PROMPT,
   SECTION_GENERATION_GROUNDING_NONE,
   SECTION_GENERATION_SYSTEM_PROMPT,
   SECTION_REVIEW_SYSTEM_PROMPT,
@@ -39,6 +40,7 @@ import {
   sectionGenerationUserContent,
   TUTOR_SYSTEM_PROMPT,
 } from './section-generation-prompts.js';
+import { bindCues, bindDiagrams, bindFocus, diagramFocusSchema, putDiagramBody, readDiagrams, sectionDiagramSchema, type DiagramFocus, type SectionDiagram } from './diagrams.js';
 
 export const GENERATE_JOB = 'section.generate';
 export const EXTRACT_JOB = 'document.extract';
@@ -330,6 +332,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         section: await sectionWithCount(section.id),
         parts: (await listParts(section.id)).map(asPart).map(named),
         draft: draft && { ...draft, parts: draft.parts.map(named) },
+        diagrams: readDiagrams(section.diagrams),
         courseAudience: readAudience(course.audience),
       };
     },
@@ -340,7 +343,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       if (section.status !== 'review' || !section.draftPlan) throw new AppError(409, 'NO_DRAFT', 'There is no draft to save');
       const { keep } = await allowedVisuals(section.id);
       const draft = readDraft(section.draftPlan) as SectionDraft;
-      await savePlan(section.id, { ...draft, parts: draft.parts.map(keep) }, section.title);
+      const bound = bindDiagrams(draft.diagrams, draft.parts.map(keep), { requireChartCitations: false });
+      await savePlan(section.id, { ...draft, diagrams: bound.diagrams, parts: bound.parts }, section.title);
       await touchCourse(section.courseId);
       if (section.autoAssessment && onAutoAssessment) {
         // One-shot: cleared only once the assessment is queued, so a failure (e.g. quota) retries on the next save.
@@ -357,9 +361,10 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       const { keep } = await allowedVisuals(section.id);
       // The storyline is the generator's, not the client's; adaptation links must point at earlier questions.
       const storyline = readDraft(section.draftPlan)?.storyline ?? '';
+      const bound = bindDiagrams(plan.diagrams, plan.parts.map(keep), { requireChartCitations: false });
       await db
         .update(courseSections)
-        .set({ draftPlan: { ...plan, storyline, parts: cleanUsesAnswers(plan.parts.map(keep)) }, updatedAt: new Date() })
+        .set({ draftPlan: { ...plan, storyline, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts) }, updatedAt: new Date() })
         .where(eq(courseSections.id, section.id));
       return this.getSection(owner, sectionId);
     },
@@ -372,6 +377,94 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .update(courseSections)
         .set({ draftPlan: null, status: n > 0 ? 'ready' : 'draft', updatedAt: new Date() })
         .where(eq(courseSections.id, section.id));
+      return this.getSection(owner, section.id);
+    },
+
+    async updateDiagram(owner: Owner, sectionId: string, diagramId: string, body: z.output<typeof putDiagramBody>) {
+      const { section } = await ownSection(owner, sectionId);
+      const draft = readDraft(section.draftPlan);
+      const write = async <P extends { diagramFocus?: DiagramFocus | null }>(diagrams: SectionDiagram[], parts: P[]) => {
+        const merged = diagrams.map((d) => (d.id === diagramId ? { ...d, ...body, id: diagramId } : d));
+        if (!merged.some((d) => d.id === diagramId)) throw notFound();
+        const bound = bindDiagrams(merged, parts, { requireChartCitations: false });
+        if (!bound.diagrams.some((d) => d.id === diagramId)) throw new AppError(422, 'INVALID_DIAGRAM', 'The diagram is not valid');
+        return bound;
+      };
+      if (draft && section.status === 'review') {
+        const bound = await write(draft.diagrams, draft.parts);
+        await db.update(courseSections).set({ draftPlan: { ...draft, diagrams: bound.diagrams, parts: bound.parts }, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+      } else {
+        const parts = (await listParts(section.id)).map(asPart);
+        const bound = await write(readDiagrams(section.diagrams), parts);
+        await db.update(courseSections).set({ diagrams: bound.diagrams, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+        await Promise.all(bound.parts.map((p) => db.update(teachingParts).set({ diagramFocus: p.diagramFocus, updatedAt: new Date() }).where(eq(teachingParts.id, p.id))));
+      }
+      return this.getSection(owner, section.id);
+    },
+
+    async deleteDiagram(owner: Owner, sectionId: string, diagramId: string) {
+      const { section } = await ownSection(owner, sectionId);
+      const draft = readDraft(section.draftPlan);
+      const drop = <P extends { diagramFocus?: DiagramFocus | null }>(diagrams: SectionDiagram[], parts: P[]) => {
+        if (!diagrams.some((d) => d.id === diagramId)) throw notFound();
+        return {
+          diagrams: diagrams.filter((d) => d.id !== diagramId),
+          parts: parts.map((p) => ({ ...p, diagramFocus: p.diagramFocus?.diagramId === diagramId ? null : p.diagramFocus })),
+        };
+      };
+      if (draft && section.status === 'review') {
+        const next = drop(draft.diagrams, draft.parts);
+        await db.update(courseSections).set({ draftPlan: { ...draft, diagrams: next.diagrams, parts: next.parts }, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+      } else {
+        const parts = (await listParts(section.id)).map(asPart);
+        const next = drop(readDiagrams(section.diagrams), parts);
+        await db.update(courseSections).set({ diagrams: next.diagrams, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+        await Promise.all(next.parts.map((p) => db.update(teachingParts).set({ diagramFocus: p.diagramFocus, updatedAt: new Date() }).where(eq(teachingParts.id, p.id))));
+      }
+      return this.getSection(owner, section.id);
+    },
+
+    async regenerateDiagram(owner: Owner, sectionId: string, diagramId: string) {
+      const { section, course } = await ownSection(owner, sectionId);
+      const draft = readDraft(section.draftPlan);
+      const live = section.status === 'review' && draft
+        ? { diagrams: draft.diagrams, parts: draft.parts, storyline: draft.storyline }
+        : { diagrams: readDiagrams(section.diagrams), parts: (await listParts(section.id)).map(asPart), storyline: section.storyline };
+      const diagram = live.diagrams.find((d) => d.id === diagramId);
+      if (!diagram) throw notFound();
+      const excerpts = await retrieveForSection(owner.id, course.id, section.id, `${diagram.title}\n${diagram.nodes.map((n) => n.label).join(' ')}`);
+      const labels = new Map<string, string>(excerpts.map((_, i) => [`R${i + 1}`, `excerpt R${i + 1}`]));
+      const content = [
+        `<course language="${course.language}">${course.title}</course>`,
+        audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
+        live.storyline ? `<storyline>\n${live.storyline}\n</storyline>` : '',
+        excerpts.length
+          ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="R${i + 1}">\n${neutralizeTags(t)}\n</excerpt>`).join('\n')}\n</reference_documents>`
+          : '',
+        `<current_diagram>${JSON.stringify(diagram)}</current_diagram>`,
+        `<parts_using_diagram>\n${live.parts.filter((p) => p.diagramFocus?.diagramId === diagramId).map((p) => p.title).join('\n') || '(none)'}\n</parts_using_diagram>`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const out = await ai.generateObject(
+        { userId: owner.id, feature: 'section_generation' },
+        { system: DIAGRAM_REGENERATE_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.3, maxOutputTokens: 3000 },
+        sectionDiagramSchema,
+      );
+      const bound = bindDiagrams(
+        live.diagrams.map((d) => (d.id === diagramId ? { ...out, id: diagramId } : d)),
+        live.parts,
+        { cite: (ids) => [...new Set(ids.map((id) => labels.get(id.trim())).filter((x): x is string => Boolean(x)))], requireChartCitations: out.kind === 'chart' },
+      );
+      const next = bound.diagrams.find((d) => d.id === diagramId);
+      if (!next) throw new AppError(422, 'INVALID_DIAGRAM', 'The regenerated diagram was not valid');
+      if (section.status === 'review' && draft) {
+        await db.update(courseSections).set({ draftPlan: { ...draft, diagrams: bound.diagrams, parts: bound.parts }, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+      } else {
+        const saved = (await listParts(section.id)).map(asPart);
+        await db.update(courseSections).set({ diagrams: bound.diagrams, updatedAt: new Date() }).where(eq(courseSections.id, section.id));
+        await Promise.all(saved.map((p, i) => db.update(teachingParts).set({ diagramFocus: bound.parts[i]?.diagramFocus ?? null, updatedAt: new Date() }).where(eq(teachingParts.id, p.id))));
+      }
       return this.getSection(owner, section.id);
     },
 
@@ -576,6 +669,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         `content:\n${part.content}`,
         `narration:\n${part.narration}`,
         part.question ? `question: ${part.question}` : '',
+        part.diagramFocus ? `diagram_focus: ${JSON.stringify(part.diagramFocus)}` : '',
         // Judging material for feedback only; the response schema never echoes it.
         feedback && part.options ? `options: ${part.options.map((o) => `${o.id}: ${o.text}`).join(' | ')}` : '',
         feedback && part.correctOptionId ? `correct_option: ${part.correctOptionId}` : '',
@@ -602,7 +696,10 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .join('\n');
       const req = { system: TUTOR_SYSTEM_PROMPT, messages: [{ role: 'user' as const, content }], temperature: 0.4, maxOutputTokens: course.language === 'ar' ? 6000 : 3000 };
       if (feedback) return { task: 'feedback' as const, ...(await ai.generateObject({ userId: owner.id, feature: 'tutor_feedback' }, req, tutorFeedback)) };
-      return { task: 'adapt' as const, ...(await ai.generateObject({ userId: owner.id, feature: 'tutor_adapt' }, req, tutorAdaptation)) };
+      const adapted = await ai.generateObject({ userId: owner.id, feature: 'tutor_adapt' }, req, tutorAdaptation);
+      const diagrams = (input.source === 'draft' ? draft?.diagrams : readDiagrams(section.diagrams)) ?? [];
+      const diagram = part.diagramFocus ? diagrams.find((d) => d.id === part.diagramFocus?.diagramId) ?? null : null;
+      return { task: 'adapt' as const, ...adapted, cues: bindCues(adapted.cues, diagram) };
     },
 
     /* ───── reference documents ───── */
@@ -714,22 +811,27 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       const { section } = await ownSection(owner, sectionId);
       const parts = await listParts(section.id);
       const position = Math.min(input.position ?? parts.length, parts.length);
+      const diagrams = readDiagrams(section.diagrams);
+      const values = partValues(input);
+      if (input.diagramFocus !== undefined) values.diagramFocus = bindFocus(input.diagramFocus, diagrams);
       const id = await db.transaction(async (tx) => {
         await tx
           .update(teachingParts)
           .set({ position: sql`${teachingParts.position} + 1` })
           .where(and(eq(teachingParts.sectionId, section.id), sql`${teachingParts.position} >= ${position}`));
-        const [p] = await tx.insert(teachingParts).values({ ...partValues(input), type: input.type, sectionId: section.id, position }).returning({ id: teachingParts.id });
+        const [p] = await tx.insert(teachingParts).values({ ...values, type: input.type, sectionId: section.id, position }).returning({ id: teachingParts.id });
         return must(p).id;
       });
       return asPart(must((await listParts(section.id)).find((p) => p.id === id)));
     },
 
     async updatePart(owner: Owner, partId: string, input: z.output<typeof updatePartBody>) {
-      const { part } = await ownPart(owner, partId);
+      const { part, section } = await ownPart(owner, partId);
+      const values = partValues(input);
+      if (input.diagramFocus !== undefined) values.diagramFocus = bindFocus(input.diagramFocus, readDiagrams(section.diagrams));
       const [p] = await db
         .update(teachingParts)
-        .set({ ...partValues(input), ...(input.type && { type: input.type }), updatedAt: new Date() })
+        .set({ ...values, ...(input.type && { type: input.type }), updatedAt: new Date() })
         .where(eq(teachingParts.id, part.id))
         .returning();
       return asPart(must(p));
@@ -903,6 +1005,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           citations: p.citations,
           visuals: p.visuals,
           usesAnswers: p.usesAnswers,
+          diagramFocus: p.diagramFocus,
           expectedAnswer: p.expectedAnswer,
           correctOptionId: p.correctOptionId,
           rubric: p.rubric,
@@ -915,6 +1018,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           title: teacherTitle.trim() || plan.title, // a title the teacher typed wins
           summary: plan.summary,
           storyline: plan.storyline,
+          diagrams: plan.diagrams,
           objectives: plan.objectives,
           durationMinutes: plan.durationMinutes,
           suggestedAssessments: plan.suggestedAssessments,
@@ -950,9 +1054,10 @@ function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): Secti
       return [{ ...at, caption: v.caption.trim() }];
     });
   };
-  const parts = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null }));
-  const used = new Set(parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
-  return { ...plan, parts: cleanUsesAnswers(parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
+  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null }));
+  const bound = bindDiagrams(plan.diagrams, mapped, { cite, requireChartCitations: true });
+  const used = new Set(bound.parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
+  return { ...plan, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
 }
 
 interface Grounding {
@@ -997,9 +1102,9 @@ function sanitizeFileName(name: string) {
 const escapeAttr = (s: string) => s.replace(/[<>"&]/g, '');
 /** Keeps uploaded text from closing or forging the prompt's delimiter tags. */
 /** Learner text cannot open or close the tutor prompt's blocks. */
-const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course)/gi, '‹$1').slice(0, 1000);
-type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback'>;
-const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course)/gi, '‹$1');
+const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course|diagram_focus)/gi, '‹$1').slice(0, 1000);
+type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus'>;
+const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course|current_diagram)/gi, '‹$1');
 
 /** Copy of a row without its identity/timestamps, for duplication. */
 function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Date }>(row: T): Omit<T, 'id' | 'createdAt' | 'updatedAt'> {
@@ -1022,7 +1127,11 @@ function partValues(input: z.output<typeof updatePartBody>) {
   return v;
 }
 
-const asPart = (p: typeof teachingParts.$inferSelect) => ({ ...p, type: p.type as (typeof import('./courses.schemas.js').PART_TYPES)[number] });
+const asPart = (p: typeof teachingParts.$inferSelect) => ({
+  ...p,
+  type: p.type as (typeof import('./courses.schemas.js').PART_TYPES)[number],
+  diagramFocus: diagramFocusSchema.nullable().safeParse(p.diagramFocus).data ?? null,
+});
 const asJob = (j: typeof jobs.$inferSelect) => ({ ...j, status: j.status as 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' });
 
 export type CoursesService = ReturnType<typeof createCoursesService>;

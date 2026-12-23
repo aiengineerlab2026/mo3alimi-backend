@@ -22,6 +22,7 @@ import {
   tutorBody,
   tutorFeedback,
 } from './courses.schemas.js';
+import { putDiagramBody, sectionDiagramSchema } from './diagrams.js';
 import type { CoursesService } from './courses.service.js';
 import { audienceRecommendation, audienceSettings } from './audience.js';
 import { DOC_KINDS, MAX_UPLOAD_BYTES } from './references.js';
@@ -31,7 +32,14 @@ const teacher = { access: { roles: ['teacher'] as const } };
 const idParam = z.object({ id: z.uuid() });
 const tags = ['courses'];
 // courseAudience: what the section inherits, so the editor can show it next to the overrides.
-const sectionDetail = z.object({ section: sectionView, parts: z.array(teacherPartView), draft: sectionDraftView.nullable(), courseAudience: audienceSettings });
+const sectionDetail = z.object({
+  section: sectionView,
+  parts: z.array(teacherPartView),
+  draft: sectionDraftView.nullable(),
+  diagrams: z.array(sectionDiagramSchema).default([]),
+  courseAudience: audienceSettings,
+});
+const diagramParams = z.object({ id: z.uuid(), diagramId: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/) });
 // Never carries expected answers or rubrics: safe to reuse for student sessions.
 const tutorTurnView = z.discriminatedUnion('task', [tutorAdaptation.extend({ task: z.literal('adapt') }), tutorFeedback.extend({ task: z.literal('feedback') })]);
 const courseUpdateView = courseView.extend({ affectedSections: z.array(z.object({ id: z.uuid(), title: z.string() })) });
@@ -134,6 +142,25 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
   );
   app.post('/sections/:id/draft/discard', { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } }, (req) =>
     courses.discardDraft(requireUser(req), req.params.id),
+  );
+
+  app.patch(
+    '/sections/:id/diagrams/:diagramId',
+    { config: teacher, schema: { tags, params: diagramParams, body: putDiagramBody, response: { 200: sectionDetail } } },
+    (req) => courses.updateDiagram(requireUser(req), req.params.id, req.params.diagramId, req.body),
+  );
+  app.delete(
+    '/sections/:id/diagrams/:diagramId',
+    { config: teacher, schema: { tags, params: diagramParams, response: { 200: sectionDetail } } },
+    (req) => courses.deleteDiagram(requireUser(req), req.params.id, req.params.diagramId),
+  );
+  app.post(
+    '/sections/:id/diagrams/:diagramId/regenerate',
+    {
+      config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } },
+      schema: { tags, params: diagramParams, response: { 200: sectionDetail } },
+    },
+    (req) => courses.regenerateDiagram(requireUser(req), req.params.id, req.params.diagramId),
   );
 
   app.put(
