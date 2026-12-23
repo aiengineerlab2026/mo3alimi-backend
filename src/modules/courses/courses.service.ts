@@ -190,6 +190,73 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
   }
 
   return {
+    /**
+     * For the tutoring module: what the live tutor may know about a course, built around one section.
+     * `parts` are that section's (its draft when source='draft'); other sections appear as an outline only.
+     * Teacher-only today (owner ⇒ else 404); student access will need an enrolment check here.
+     */
+    async learningContext(owner: Owner, sectionId: string, source: 'draft' | 'saved') {
+      const { section, course } = await ownSection(owner, sectionId);
+      const draft = readDraft(section.draftPlan);
+      if (source === 'draft' && (section.status !== 'review' || !draft)) throw new AppError(409, 'NO_DRAFT', 'There is no draft to preview');
+      const { keep } = await allowedVisuals(section.id);
+      const raw: LearningPart[] = source === 'draft' && draft ? draft.parts : (await listParts(section.id)).map(asPart);
+      const parts = raw.map((p) => shownMaterial(keep(p)));
+      const rows = await db
+        .select({ id: courseSections.id, position: courseSections.position, title: courseSections.title, summary: courseSections.summary, objectives: courseSections.objectives })
+        .from(courseSections)
+        .where(eq(courseSections.courseId, course.id))
+        .orderBy(asc(courseSections.position));
+      const titles = await db
+        .select({ sectionId: teachingParts.sectionId, title: teachingParts.title })
+        .from(teachingParts)
+        .innerJoin(courseSections, eq(courseSections.id, teachingParts.sectionId))
+        .where(eq(courseSections.courseId, course.id))
+        .orderBy(asc(teachingParts.position));
+      return {
+        course: { id: course.id, title: course.title, language: course.language as 'ar' | 'en', description: course.description },
+        audience: audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
+        sourceMode: section.sourceMode,
+        section: {
+          id: section.id,
+          title: (source === 'draft' && draft?.title) || section.title,
+          storyline: (source === 'draft' ? draft?.storyline : section.storyline) ?? '',
+          objectives: (source === 'draft' ? draft?.objectives : section.objectives) ?? [],
+        },
+        parts,
+        diagrams: (source === 'draft' ? draft?.diagrams : readDiagrams(section.diagrams)) ?? [],
+        outline: rows.map((r) => ({
+          ...r,
+          // The open section is named as the learner sees it (an unnamed section takes its draft's title).
+          title: r.id === section.id ? (source === 'draft' && draft?.title) || section.title : r.title,
+          partTitles: r.id === section.id ? parts.map((p) => p.title) : titles.filter((t) => t.sectionId === r.id).map((t) => t.title),
+        })),
+      };
+    },
+
+    /** Course-wide retrieval for the tutor: every section's selected ranges, filtered by course in SQL. */
+    async retrieveForCourse(owner: Owner, courseId: string, query: string, k = 4) {
+      const c = await ownCourse(owner, courseId);
+      const refs = await db
+        .select({ documentId: sectionReferences.documentId, fromUnit: sectionReferences.fromUnit, toUnit: sectionReferences.toUnit })
+        .from(sectionReferences)
+        .innerJoin(courseSections, eq(courseSections.id, sectionReferences.sectionId))
+        .where(eq(courseSections.courseId, c.id));
+      if (!refs.length) return [];
+      const [q] = await ai.embed({ userId: owner.id, feature: 'reference_retrieval' }, [query.slice(0, 4000)], 'query');
+      const inRange = or(...refs.map((r) => and(eq(documentChunks.documentId, r.documentId), between(documentChunks.unit, r.fromUnit, r.toUnit))));
+      const rows = await db.execute<{ content: string }>(sql`
+        with scoped as materialized (
+          select ${documentChunks.content} as content, ${documentChunks.embedding} as embedding
+          from ${documentChunks}
+          where ${documentChunks.courseId} = ${c.id} and ${documentChunks.embeddingModel} = ${ai.embeddingModel()} and ${inRange}
+        )
+        select content from scoped
+        order by embedding operator(extensions.<=>) ${JSON.stringify(must(q))}::extensions.vector
+        limit ${k}`);
+      return rows.rows.map((r) => neutralizeTags(r.content));
+    },
+
     /** For other modules: the owner's section with its course and parts; not owned ⇒ 404. */
     async ownedSection(owner: Owner, sectionId: string) {
       const { section, course } = await ownSection(owner, sectionId);
@@ -579,6 +646,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           audience: audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
           teacherRequest: section.description,
           groundingPrompt: grounding.prompt,
+          courseOutline: await courseOutline(course.id, section.id),
         };
         const caller = { userId: job.ownerId, feature: 'section_generation' };
         // Vocalised Arabic narration costs more tokens; too small a budget truncates the JSON.
@@ -892,6 +960,17 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     return rows.rows.map((r) => r.content);
   }
 
+  /** Other sections in order (title + summary), marking where this one sits; '' for a one-section course. */
+  async function courseOutline(courseId: string, sectionId: string) {
+    const rows = await db
+      .select({ id: courseSections.id, title: courseSections.title, summary: courseSections.summary })
+      .from(courseSections)
+      .where(eq(courseSections.courseId, courseId))
+      .orderBy(asc(courseSections.position));
+    if (rows.length < 2) return '';
+    return rows.map((r, i) => (r.id === sectionId ? `${i + 1}. (this section)` : `${i + 1}. ${neutralizeTags(r.title || '(untitled)')}${r.summary ? ` — ${neutralizeTags(r.summary)}` : ''}`)).join('\n');
+  }
+
   async function setPhase(jobId: string, phase: 'indexing' | 'planning' | 'generating' | 'reviewing') {
     await db.update(jobs).set({ phase, updatedAt: new Date() }).where(eq(jobs.id, jobId));
   }
@@ -1006,6 +1085,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           visuals: p.visuals,
           usesAnswers: p.usesAnswers,
           diagramFocus: p.diagramFocus,
+          material: p.material,
           expectedAnswer: p.expectedAnswer,
           correctOptionId: p.correctOptionId,
           rubric: p.rubric,
@@ -1054,7 +1134,7 @@ function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): Secti
       return [{ ...at, caption: v.caption.trim() }];
     });
   };
-  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null }));
+  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null, material: null }));
   const bound = bindDiagrams(plan.diagrams, mapped, { cite, requireChartCitations: true });
   const used = new Set(bound.parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
   return { ...plan, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
@@ -1103,8 +1183,9 @@ const escapeAttr = (s: string) => s.replace(/[<>"&]/g, '');
 /** Keeps uploaded text from closing or forging the prompt's delimiter tags. */
 /** Learner text cannot open or close the tutor prompt's blocks. */
 const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course|diagram_focus)/gi, '‹$1').slice(0, 1000);
-type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus'>;
-const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course|current_diagram)/gi, '‹$1');
+type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus' | 'material'>;
+export type LearningPart = TutorPart & { visuals: PartVisual[] };
+const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course_outline|course|current_diagram)/gi, '‹$1');
 
 /** Copy of a row without its identity/timestamps, for duplication. */
 function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Date }>(row: T): Omit<T, 'id' | 'createdAt' | 'updatedAt'> {
@@ -1118,10 +1199,17 @@ function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Dat
 /** Stored drafts may predate newer fields: parsing fills their defaults (the response encoder doesn't). */
 const readDraft = (v: unknown): SectionDraft | null => (v ? sectionDraftView.parse(v) : null);
 
+/** Learners get only the material the teacher picked when a part has both a diagram focus and a visual. */
+export function shownMaterial<P extends { material: 'diagram' | 'visual' | null; diagramFocus: DiagramFocus | null; visuals: PartVisual[] }>(p: P): P {
+  if (p.material === 'diagram' && p.diagramFocus) return { ...p, visuals: [] };
+  if (p.material === 'visual' && p.visuals.length) return { ...p, diagramFocus: null };
+  return p;
+}
+
 /** Explicit column mapping: request bodies are never spread into writes. */
 function partValues(input: z.output<typeof updatePartBody>) {
   const v: Partial<typeof teachingParts.$inferInsert> = {};
-  for (const k of ['title', 'content', 'narration', 'question', 'options', 'interactionRequired', 'hint', 'correctFeedback', 'incorrectFeedback', 'expectedAnswer', 'correctOptionId', 'rubric', 'maxAttempts', 'allowSkip', 'attachmentRequired', 'approved'] as const) {
+  for (const k of ['title', 'content', 'narration', 'question', 'options', 'interactionRequired', 'hint', 'correctFeedback', 'incorrectFeedback', 'expectedAnswer', 'correctOptionId', 'rubric', 'maxAttempts', 'allowSkip', 'attachmentRequired', 'approved', 'material'] as const) {
     if (input[k] !== undefined) (v as Record<string, unknown>)[k] = input[k];
   }
   return v;
@@ -1131,6 +1219,7 @@ const asPart = (p: typeof teachingParts.$inferSelect) => ({
   ...p,
   type: p.type as (typeof import('./courses.schemas.js').PART_TYPES)[number],
   diagramFocus: diagramFocusSchema.nullable().safeParse(p.diagramFocus).data ?? null,
+  material: p.material === 'diagram' || p.material === 'visual' ? p.material : null,
 });
 const asJob = (j: typeof jobs.$inferSelect) => ({ ...j, status: j.status as 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' });
 

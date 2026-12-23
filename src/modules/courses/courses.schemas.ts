@@ -90,6 +90,10 @@ export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
 const optionSchema = z.object({ id: z.string().regex(/^[a-z0-9]{1,8}$/), text: text(500).min(1).overwrite(stripGeometricShapes) });
 
 /** Editable part fields (teacher). Same shape for create and update; create requires `type`. */
+/** Which material students see when a part has both a diagram focus and a reference visual; null = automatic (diagram first). */
+export const PART_MATERIALS = ['diagram', 'visual'] as const;
+const partMaterial = z.enum(PART_MATERIALS).nullable();
+
 const partFields = {
   title: text(200),
   content: text(8000),
@@ -108,6 +112,7 @@ const partFields = {
   attachmentRequired: z.boolean(),
   approved: z.boolean(),
   diagramFocus: diagramFocusSchema.nullable(),
+  material: partMaterial,
 };
 const asPartRecord = (raw: unknown) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? stripPartGeometry({ ...(raw as Record<string, unknown>) }) : raw);
 export const createPartBody = z.preprocess(asPartRecord, z.object({ type: z.enum(PART_TYPES), position: z.number().int().min(0).optional(), ...z.object(partFields).partial().shape }));
@@ -180,6 +185,7 @@ export const teacherPartView = z.object({
   visuals: z.array(visualView),
   usesAnswers: z.array(z.number().int()),
   diagramFocus: diagramFocusSchema.nullable().default(null),
+  material: partMaterial.default(null),
   expectedAnswer: z.string().nullable(),
   correctOptionId: z.string().nullable(),
   rubric: z.string().nullable(),
@@ -243,7 +249,7 @@ const genPart = z.object({
   diagramFocus: diagramFocusSchema
     .nullable()
     .default(null)
-    .describe('When this part narrates a shared section diagram: that diagram\'s id plus the nodes/edges/cues to highlight. Null when the part uses a reference visual or no visual.'),
+    .describe('When this part narrates a shared section diagram: that diagram\'s id plus the nodes/edges/cues to highlight. A part may have both this and a visual excerpt (the teacher picks which students see). Null when no diagram fits.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -330,7 +336,7 @@ export const sectionDraftView = z.object({
   suggestedAssessments: z.array(z.string()),
   // Drafts stored before attachmentRequired existed read as false.
   // Drafts stored before the tutor redesign read with no adaptation links and no storyline.
-  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null) })),
+  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null), material: partMaterial.default(null) })),
   diagrams: z.array(sectionDiagramSchema).max(6).default([]),
   storyline: z.string().default(''),
   contextWarning: z.string().nullable(),
@@ -346,6 +352,7 @@ const editPart = genPart.extend({
   question: text(2000).nullable(),
   options: z.array(optionSchema).max(6).nullable(),
   visuals: storedVisuals,
+  material: partMaterial.default(null),
 });
 
 /** Teacher edits to an existing draft; empty optional fields are normalised to null. */

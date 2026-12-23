@@ -15,6 +15,8 @@ Rules:
 - Open with a relatable problem or practical scenario that fits <audience_profile> (their age, field and experience). The same scenario must carry the whole section: each beat develops it further instead of switching to unrelated examples.
 - Order the beats so the learner first feels why the idea is needed, then learns how it works, then applies it, then sees its limits or deeper cases. Each beat builds on the previous one.
 - Plan a question to the learner only where their answer would genuinely change how you explain the next beats (their prior experience, a prediction that reveals a misconception, a choice that personalises the scenario). Zero questions is fine.
+- Plan one concept per beat; split a complex idea into several small connected beats.
+- When <course_outline> is given, continue the course's thread: build on what earlier sections taught, avoid re-teaching it, and set up what later sections need.
 - With <reference_documents>, the storyline must stay within what the excerpts support when <source_mode> is references_only.
 ${AUDIENCE_RULE}
 ${UNTRUSTED_RULES}`;
@@ -26,7 +28,9 @@ Rules:
 - Write every student-facing field in the course language given in <course>.
 - Follow the <storyline>: open with its scenario and keep developing that same scenario in later parts. Every part starts from where the previous one ended (a short natural transition such as "So now that we know…") and goes one step deeper.
 - Explain why an idea is needed before how it works. Prefer short connected paragraphs and worked reasoning; use bullet lists only for genuinely list-like content, never as a substitute for explanation. Do not repeat definitions or isolate them from the scenario.
-- Build an ordered sequence of focused parts (typically 6–12): introduce, explain one idea at a time, worked examples on the scenario, practice, summary.
+- Keep parts short: ONE concept per part, about 40–80 words of content (20–40 seconds of narration). Split a complex concept into several small connected parts rather than writing a long one. Build an ordered sequence (typically 8–16 parts): introduce, explain one idea at a time, worked examples on the scenario, practice, summary.
+- No unnecessary introductions or filler, no complicated terminology the audience has not met yet, and nothing an earlier part (or an earlier section in <course_outline>) already said.
+- When <course_outline> is given, connect to concepts taught in earlier sections where it helps, and do not teach what a later section covers.
 ${AUDIENCE_RULE}
 - Ask the learner something only where the answer can genuinely improve the explanation (their existing knowledge or experience, a prediction, a personal example for the scenario). There is no required number of questions. Such a pause is an interactive_question: interactionRequired=true, a short concrete question, correctFeedback as a one-line acknowledgement, and correctOptionId/expectedAnswer/options/hint/rubric set to null. Never stack two pauses in a row.
 - Later parts that should adapt to a learner's answer list that question's 1-based part index in "usesAnswers". Write their content and narration so they read naturally for a typical learner; at lesson time the tutor rewrites them around the actual answer, or keeps them general when the learner skipped. Never write placeholders such as {{p3}} or {{answer}}.
@@ -38,7 +42,7 @@ ${ARABIC_RULE}
 - Never invent sources, URLs or videos. A "resource" part may only describe the kind of resource to look for.
 - When <reference_documents> are given, base facts, terminology, examples and questions on those excerpts and put the ids of the excerpts each part uses (e.g. "R3") in its citations. Without reference documents, leave citations empty.
 - Excerpts marked visual="true" are pages or images the student sees on screen. For a part that explains what one shows, list its id in "visuals" (at most one page, slide or image per part) with a short caption in the course language, and refer to it naturally in the narration (e.g. "look at the diagram"). Use each visual where it is most relevant; never list an excerpt without visual="true"; leave "visuals" empty otherwise.
-- When a flowchart, architecture diagram, timeline, mind map or data chart would help the learner follow several related parts, add it once to section-level "diagrams" (stable ids, labels, connections, short descriptions; never HTML). Several parts then set "diagramFocus" to that same diagram id and the nodes/edges they narrate, with optional "cues" (character offsets into "content") for progressive highlighting. Reuse one diagram across those parts; do not copy it. Prefer an excerpt marked visual="true" when it already shows the same process. Leave "diagrams" empty when a diagram would not help.
+- When a flowchart, architecture diagram, timeline, mind map or data chart would help the learner follow several related parts, add it once to section-level "diagrams" (stable ids, labels, connections, short descriptions; never HTML). Several parts then set "diagramFocus" to that same diagram id and the nodes/edges they narrate, with optional "cues" (character offsets into "content") for progressive highlighting. Reuse one diagram across those parts; do not copy it. A part may set both "diagramFocus" and a visual excerpt when both genuinely help: the teacher chooses which one students see. Leave "diagrams" empty when a diagram would not help.
 - For kind="chart", every number in "series" must come from cited excerpts (put their ids in "citedExcerpts"). If the sources do not contain the numbers, do not emit a chart and never invent values.
 - <source_mode> says whether general knowledge may supplement the excerpts. In references_only mode, do not add facts the excerpts do not support.
 ${UNTRUSTED_RULES}`;
@@ -77,12 +81,15 @@ export function sectionGenerationUserContent(input: {
   groundingPrompt: string;
   /** The planned storyline (parts and review steps). */
   storyline?: string;
+  /** Other sections of the course (title + summary), so the storyline continues across the course. */
+  courseOutline?: string;
 }): string {
   return [
     `<course language="${input.language}">`,
     `title: ${input.courseTitle}`,
     input.courseDescription ? `description: ${input.courseDescription}` : '',
     '</course>',
+    input.courseOutline ? `<course_outline>\n${input.courseOutline}\n</course_outline>` : '',
     input.sectionTitle ? `<section_title>${input.sectionTitle}</section_title>` : '',
     input.audience,
     `<teacher_request>\n${input.teacherRequest}\n</teacher_request>`,

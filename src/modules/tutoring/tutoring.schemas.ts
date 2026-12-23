@@ -1,0 +1,95 @@
+import { z } from 'zod';
+import { sectionDiagramSchema } from '../courses/diagrams.js';
+
+export const LEARNER_ACTIONS = ['message', 'understood', 'again', 'skip'] as const;
+export const COMPREHENSION = ['unknown', 'understood', 'partial', 'confused', 'incorrect'] as const;
+export const NEXT_ACTIONS = ['explain', 'clarify', 'ask', 'evaluate', 'prerequisite', 'repeat', 'continue'] as const;
+/** Re-explanations of one part before the tutor wraps up and offers to move on (the learner can always skip). */
+export const MAX_ATTEMPTS = 3;
+
+const ids = z.array(z.string().max(40)).max(12).default([]);
+const notes = z.array(z.string().max(160)).max(5).default([]);
+
+export const startSessionBody = z.object({
+  sectionId: z.uuid(),
+  /** draft = the section's draft under review; saved = its saved parts. */
+  source: z.enum(['draft', 'saved']),
+  /** Discard this user's earlier preview of the section and start over. */
+  restart: z.boolean().default(false),
+  /** Preview just this part (0-based): always a fresh session that ends after it. */
+  part: z.number().int().min(0).max(19).optional(),
+});
+
+export const turnBody = z
+  .object({
+    /** Client-generated, so a retried request is answered once. */
+    turnId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+    /** The session version the client is looking at; an older one is stale and rejected. */
+    version: z.number().int().min(0),
+    action: z.enum(LEARNER_ACTIONS),
+    text: z.string().trim().max(2000).optional(),
+  })
+  .refine((b) => b.action !== 'message' || !!b.text, { error: 'A message needs text', path: ['text'] });
+
+/** What the tutor model returns for one turn. Validated before anything is stored or shown. */
+export const tutorTurnOutput = z.object({
+  reply: z.string().min(1).max(4000),
+  comprehension: z.enum(COMPREHENSION),
+  nextAction: z.enum(NEXT_ACTIONS),
+  highlights: z.object({ nodes: ids, edges: ids }).default({ nodes: [], edges: [] }),
+  memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
+});
+export type TutorTurnOutput = z.output<typeof tutorTurnOutput>;
+
+/** Stored per session; merged after every turn, capped so prompts stay small. */
+export const learnerMemory = z.object({
+  understood: z.array(z.string()).default([]),
+  misconceptions: z.array(z.string()).default([]),
+  preferences: z.array(z.string()).default([]),
+});
+export type LearnerMemory = z.output<typeof learnerMemory>;
+
+const visual = z.object({ documentId: z.uuid(), unit: z.number().int(), kind: z.string(), caption: z.string() });
+const highlight = z.object({ diagramId: z.string().nullable(), nodes: z.array(z.string()), edges: z.array(z.string()) });
+
+/** Student-safe: never carries expected answers, correct options, rubrics or upcoming parts. */
+export const sessionView = z.object({
+  id: z.uuid(),
+  kind: z.enum(['preview', 'student']),
+  status: z.enum(['active', 'finished']),
+  /** section = learn on from here; part = a single-part preview. */
+  scope: z.enum(['section', 'part']),
+  version: z.number().int(),
+  courseTitle: z.string(),
+  language: z.enum(['ar', 'en']),
+  section: z.object({ id: z.uuid(), title: z.string(), index: z.number().int(), count: z.number().int() }),
+  part: z
+    .object({
+      index: z.number().int(),
+      total: z.number().int(),
+      title: z.string(),
+      type: z.string(),
+      question: z.string().nullable(),
+      options: z.array(z.object({ id: z.string(), text: z.string() })).nullable(),
+      visuals: z.array(visual),
+      diagramFocus: highlight.nullable(),
+    })
+    .nullable(),
+  /** Course outline for the syllabus: section and part titles only (no content, no answers). */
+  syllabus: z.array(z.object({ id: z.uuid(), title: z.string(), parts: z.array(z.string()) })),
+  attempts: z.number().int(),
+  maxAttempts: z.number().int(),
+  diagrams: z.array(sectionDiagramSchema),
+  messages: z.array(
+    z.object({
+      id: z.uuid(),
+      role: z.enum(['tutor', 'learner']),
+      text: z.string(),
+      sectionId: z.uuid(),
+      partIndex: z.number().int(),
+      highlights: highlight.nullable(),
+      createdAt: z.date(),
+    }),
+  ),
+});
+export type SessionView = z.output<typeof sessionView>;

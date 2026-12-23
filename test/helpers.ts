@@ -17,7 +17,7 @@ afterAll(() => pool.end());
 /** Each test starts from empty tables. */
 export function resetDbBeforeEach() {
   beforeEach(async () => {
-    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota, app.courses, app.course_sections, app.teaching_parts, app.jobs, app.course_documents, app.document_chunks, app.section_references, app.assessments, app.assessment_questions, app.prompt_hides cascade`);
+    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota, app.courses, app.course_sections, app.teaching_parts, app.jobs, app.course_documents, app.document_chunks, app.section_references, app.assessments, app.assessment_questions, app.prompt_hides, app.learning_sessions, app.learning_messages cascade`);
   });
 }
 

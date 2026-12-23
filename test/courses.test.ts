@@ -313,6 +313,9 @@ describe('course builder: sections and generation', () => {
     const withFile = await app.inject({ method: 'PATCH', url: `/api/v1/parts/${p2.id}`, headers: t, payload: { attachmentRequired: true } });
     expect(withFile.json()).toMatchObject({ attachmentRequired: true });
     expect((await app.inject({ method: 'PATCH', url: `/api/v1/parts/${p2.id}`, headers: t, payload: { attachmentRequired: 'yes' } })).statusCode).toBe(400);
+    // Teacher's pick between diagram and image: only the two known values.
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/parts/${p2.id}`, headers: t, payload: { material: 'visual' } })).json()).toMatchObject({ material: 'visual' });
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/parts/${p2.id}`, headers: t, payload: { material: 'video' } })).statusCode).toBe(400);
     // Mass assignment: unknown fields (sectionId, aiGenerated) are stripped by the schema, never written.
     expect((await app.inject({ method: 'PATCH', url: `/api/v1/parts/${p2.id}`, headers: t, payload: { sectionId: s2.id } })).statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: `/api/v1/sections/${section.id}`, headers: t })).json<{ parts: unknown[] }>().parts).toHaveLength(2);

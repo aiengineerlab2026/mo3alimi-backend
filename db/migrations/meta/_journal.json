@@ -120,6 +120,27 @@
       "when": 1797984000000,
       "tag": "0016_section_diagrams",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798026384937,
+      "tag": "0017_learning_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798027525333,
+      "tag": "0018_session_only_part",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798028514205,
+      "tag": "0019_part_material",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,1 @@
+ALTER TABLE "app"."teaching_parts" ADD COLUMN "material" text;

@@ -286,6 +286,8 @@ export const teachingParts = app
       usesAnswers: jsonb('uses_answers').$type<number[]>().notNull().default(sql`'[]'::jsonb`),
       // Which shared section diagram (and nodes/edges) this part narrates; null when it has none.
       diagramFocus: jsonb('diagram_focus').$type<Record<string, unknown> | null>(),
+      // What students see when the part has both: 'diagram' or 'visual' (its reference image/page); null = automatic.
+      material: text('material').$type<'diagram' | 'visual'>(),
       // Private: never serialized to students.
       expectedAnswer: text('expected_answer'),
       correctOptionId: text('correct_option_id'),
@@ -499,5 +501,67 @@ export const ttsAudio = app
       createdAt: createdAt(),
     },
     (t) => [index('tts_audio_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
+/**
+ * A learner's journey through a course with the live tutor. kind=preview is a teacher's isolated student-style
+ * session (never counts as progress or grades); kind=student is a real learner. Position and memory live here so
+ * learning resumes where it stopped.
+ */
+export const learningSessions = app
+  .table(
+    'learning_sessions',
+    {
+      id: id(),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      kind: text('kind').notNull(), // preview | student
+      // preview only: 'draft' plays the section's draft under review; otherwise saved parts.
+      source: text('source').notNull().default('saved'), // draft | saved
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      partIndex: integer('part_index').notNull().default(0),
+      // Single-part preview: the session ends after this part instead of continuing.
+      onlyPart: integer('only_part'),
+      // Re-explanations of the current part; bounded so the tutor cannot loop forever.
+      attempts: integer('attempts').notNull().default(0),
+      // LearnerMemory: understood concepts, misconceptions, preferences, answers.
+      memory: jsonb('memory').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+      status: text('status').notNull().default('active'), // active | finished
+      // Bumped on every turn: a request carrying an older version is stale and rejected.
+      version: integer('version').notNull().default(0),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('learning_sessions_user_course_idx').on(t.userId, t.courseId, t.kind, t.updatedAt), index('learning_sessions_section_idx').on(t.sectionId)],
+  )
+  .enableRLS();
+
+export const learningMessages = app
+  .table(
+    'learning_messages',
+    {
+      id: id(),
+      sessionId: uuid('session_id')
+        .notNull()
+        .references(() => learningSessions.id, { onDelete: 'cascade' }),
+      role: text('role').notNull(), // tutor | learner
+      text: text('text').notNull(),
+      narration: text('narration').notNull().default(''),
+      sectionId: uuid('section_id').notNull(),
+      partIndex: integer('part_index').notNull(),
+      // tutor only: diagram focus/visual highlights to sync with this message.
+      highlights: jsonb('highlights').$type<Record<string, unknown> | null>(),
+      // learner only: client-generated id, so a retried request is answered once.
+      clientTurnId: text('client_turn_id'),
+      createdAt: createdAt(),
+    },
+    (t) => [index('learning_messages_session_idx').on(t.sessionId, t.createdAt), uniqueIndex('learning_messages_turn_uq').on(t.sessionId, t.clientTurnId)],
   )
   .enableRLS();

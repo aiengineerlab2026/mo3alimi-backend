@@ -22,6 +22,8 @@ import { assessmentsRoutes } from './modules/assessments/assessments.routes.js';
 import { generateAssessmentBody } from './modules/assessments/assessments.schemas.js';
 import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/assessments.service.js';
 import { coursesRoutes } from './modules/courses/courses.routes.js';
+import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
+import { createTutoringService } from './modules/tutoring/tutoring.service.js';
 import { createCoursesService, EXTRACT_JOB, GENERATE_JOB } from './modules/courses/courses.service.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
@@ -96,6 +98,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
+  const tutoring = createTutoringService(db, ai, courses);
 
   await app.register(helmet, {
     contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
@@ -126,6 +129,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });
+  await app.register(tutoringRoutes, { prefix: '/api/v1', tutoring });
   await app.register(assessmentsRoutes, { prefix: '/api/v1', assessments });
   await app.register(promptsRoutes, { prefix: '/api/v1', prompts: createPromptsService(db) });
 

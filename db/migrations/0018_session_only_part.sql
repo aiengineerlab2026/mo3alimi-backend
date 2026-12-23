@@ -1,0 +1,1 @@
+ALTER TABLE "app"."learning_sessions" ADD COLUMN "only_part" integer;
