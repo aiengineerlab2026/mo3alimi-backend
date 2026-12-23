@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { sectionDiagramSchema } from '../courses/diagrams.js';
 
-export const LEARNER_ACTIONS = ['message', 'understood', 'again', 'skip'] as const;
+/** video_continue / video_skip leave a part's video stage (a required video must be watched, or have failed to play). */
+export const LEARNER_ACTIONS = ['message', 'understood', 'again', 'skip', 'video_continue', 'video_skip'] as const;
 export const COMPREHENSION = ['unknown', 'understood', 'partial', 'confused', 'incorrect'] as const;
 export const NEXT_ACTIONS = ['explain', 'clarify', 'ask', 'evaluate', 'prerequisite', 'repeat', 'continue'] as const;
 /** Re-explanations of one part before the tutor wraps up and offers to move on (the learner can always skip). */
@@ -18,6 +19,14 @@ export const startSessionBody = z.object({
   restart: z.boolean().default(false),
   /** Preview just this part (0-based): always a fresh session that ends after it. */
   part: z.number().int().min(0).max(19).optional(),
+});
+
+export const videoProgressBody = z.object({
+  videoId: z.uuid(),
+  position: z.number().min(0).max(86_400),
+  duration: z.number().min(0).max(86_400),
+  /** progress = periodic position; ended = played to the end; failed = the browser could not play it. */
+  event: z.enum(['progress', 'ended', 'failed']),
 });
 
 export const turnBody = z
@@ -96,12 +105,21 @@ export const sessionView = z.object({
       options: z.array(z.object({ id: z.string(), text: z.string() })).nullable(),
       visuals: z.array(visual),
       diagramFocus: highlight.nullable(),
+      /** The part's teacher video (ready ones only), with this session's resume position. */
+      video: z
+        .object({ id: z.uuid(), required: z.boolean(), hasCaptions: z.boolean(), position: z.number(), completed: z.boolean(), failed: z.boolean() })
+        .nullable(),
     })
     .nullable(),
+  /** The part is done and its video is showing; video_continue / video_skip moves on. */
+  videoStage: z.boolean(),
   /** Course outline for the syllabus: section and part titles only (no content, no answers). */
   syllabus: z.array(z.object({ id: z.uuid(), title: z.string(), parts: z.array(z.string()) })),
   attempts: z.number().int(),
   maxAttempts: z.number().int(),
+  /** Extra AI questions allowed in this section (snapshotted); asksUsed counts free-form questions only. */
+  askLimit: z.number().int(),
+  asksUsed: z.number().int(),
   diagrams: z.array(sectionDiagramSchema),
   messages: z.array(
     z.object({

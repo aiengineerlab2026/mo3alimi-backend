@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramText, sectionDiagramSchema } from './diagrams.js';
+import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramText, pruneUnmapped, sectionDiagramSchema, unmappedNodes } from './diagrams.js';
 
 const flow = {
   id: 'cycle',
@@ -152,5 +152,45 @@ describe('bindFocus', () => {
     const { diagrams } = bindDiagrams([typed], []);
     expect(diagrams[0]?.nodes).toMatchObject([{ type: 'process', icon: 'cloud', group: 'Sky' }, { type: 'output', icon: null, group: '' }]);
     expect(diagrams[0]?.chartType).toBe('bar');
+  });
+});
+
+describe('node mapping validation', () => {
+  const d = bindDiagrams(
+    [
+      {
+        id: 'flow', kind: 'flowchart', title: 'Flow',
+        nodes: [
+          { id: 'a', label: 'A', purpose: 'Starts it', input: 'raw', output: 'clean', example: 'a bus braking' },
+          { id: 'b', label: 'B' },
+          { id: 'c', label: 'C' },
+          { id: 'n', label: 'Side note', type: 'note' },
+        ],
+        edges: [{ id: 'ab', from: 'a', to: 'b' }, { id: 'bc', from: 'b', to: 'c' }],
+      },
+      { id: 'lonely', kind: 'flowchart', title: 'Unused', nodes: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], edges: [] },
+    ],
+    [],
+  ).diagrams;
+  const parts = [{ diagramFocus: { diagramId: 'flow', nodes: ['a'], edges: [], cues: [{ at: 0, nodes: ['b'], edges: ['ab'] }] } }];
+
+  it('keeps node details', () => {
+    expect(d[0]?.nodes[0]).toMatchObject({ purpose: 'Starts it', input: 'raw', output: 'clean', example: 'a bus braking' });
+    expect(d[0]?.nodes[1]).toMatchObject({ purpose: '', example: '' });
+  });
+
+  it('lists nodes no part explains (notes exempt)', () => {
+    expect(unmappedNodes(d, parts)).toEqual([
+      { diagramId: 'flow', nodes: ['c'] },
+      { diagramId: 'lonely', nodes: ['x', 'y'] },
+    ]);
+  });
+
+  it('drops unexplained nodes with their edges, and diagrams left with fewer than two nodes', () => {
+    const out = pruneUnmapped(d, parts);
+    expect(out.diagrams.map((x) => x.id)).toEqual(['flow']);
+    expect(out.diagrams[0]?.nodes.map((n) => n.id)).toEqual(['a', 'b', 'n']);
+    expect(out.diagrams[0]?.edges.map((e) => e.id)).toEqual(['ab']);
+    expect(out.parts[0]?.diagramFocus).toMatchObject({ diagramId: 'flow', nodes: ['a', 'b'] });
   });
 });

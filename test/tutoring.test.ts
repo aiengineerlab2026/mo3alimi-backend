@@ -24,7 +24,6 @@ const visualPlan = (prefix: string) => {
   const p = plan(prefix);
   return {
     ...p,
-    diagrams: [RAG, QA],
     parts: [
       {
         ...p.parts[0],
@@ -33,8 +32,10 @@ const visualPlan = (prefix: string) => {
       },
       // Points at a node that does not exist: no diagram, never an arbitrary highlight.
       { ...p.parts[1], diagramFocus: { diagramId: 'rag', nodes: ['ghost'], edges: [], cues: [] } },
-      p.parts[2],
+      // The recap explains the rest, so every node is used by some part.
+      { ...p.parts[2], diagramFocus: { diagramId: 'qa', nodes: ['q', 'a'], edges: ['qa1'], cues: [] } },
     ],
+    diagrams: [RAG, QA],
   };
 };
 const plan = (prefix: string) => ({
@@ -50,6 +51,7 @@ const turn = (t: Partial<Turn> = {}) => JSON.stringify({ reply: 'Good thinking!'
 
 type View = {
   id: string; version: number; status: string; attempts: number; scope: string; voice: string;
+  askLimit: number; asksUsed: number;
   syllabus: { id: string; title: string; parts: string[] }[];
   section: { id: string; index: number; count: number };
   part: { index: number; total: number; title: string } | null;
@@ -90,6 +92,7 @@ describe('learning sessions (preview)', () => {
     expect(res.statusCode).toBe(200);
     const v = res.json<View>();
     expect(v.part).toMatchObject({ index: 0, total: 3, title: 'A intro' });
+    expect(v).toMatchObject({ askLimit: 20, asksUsed: 0 });
     // Every explanation part ends with a comprehension check; the syllabus lists titles only.
     expect(v.messages).toEqual([
       expect.objectContaining({ role: 'tutor', text: 'A intro content', partIndex: 0 }),
@@ -286,5 +289,50 @@ describe('learning sessions (preview)', () => {
     const sent = JSON.stringify(tutorCalls().at(-1));
     expect(sent).toContain('Nice try, {{name}}.');
     expect(sent).not.toContain('Sara');
+  });
+
+  it('caps extra AI questions and does not count CHECK answers or scored replies', async () => {
+    const { app, t, sections, start, send, tutorCalls, reply } = await setup();
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/sections/${sections[0]}`, headers: t, payload: { askLimit: 1 } })).statusCode).toBe(200);
+    let v = (await start({ sectionId: sections[0], source: 'draft', restart: true })).json<View>();
+    expect(v).toMatchObject({ askLimit: 1, asksUsed: 0 });
+
+    reply(turn({ comprehension: 'confused', nextAction: 'repeat' }));
+    v = (await send(v, { action: 'again', text: 'Explain again' })).json<View>();
+    expect(v.asksUsed).toBe(0);
+    const afterAgain = tutorCalls().length;
+
+    reply(turn({ comprehension: 'partial', nextAction: 'clarify' }));
+    v = (await send(v, { action: 'message', text: 'Why does it keep moving?' })).json<View>();
+    expect(v.asksUsed).toBe(1);
+    expect(tutorCalls()).toHaveLength(afterAgain + 1);
+
+    v = (await send(v, { action: 'message', text: 'And another thing?' })).json<View>();
+    expect(v.asksUsed).toBe(1);
+    expect(v.messages.at(-1)?.text).toContain('asked all the questions');
+    expect(tutorCalls()).toHaveLength(afterAgain + 1);
+
+    v = (await send(v, { action: 'skip' })).json<View>();
+    expect(v.part?.index).toBe(1);
+    const beforeAnswer = tutorCalls().length;
+    reply(turn({ comprehension: 'understood', nextAction: 'continue' }));
+    v = (await send(v, { action: 'message', text: 'Bodies keep moving' })).json<View>();
+    expect(v.asksUsed).toBe(1);
+    expect(tutorCalls()).toHaveLength(beforeAnswer + 1);
+  });
+
+  it('resets extra questions when the lesson moves to the next section', async () => {
+    const { app, t, sections, start, send } = await setup({ sections: 2 });
+    await app.inject({ method: 'PATCH', url: `/api/v1/sections/${sections[0]}`, headers: t, payload: { askLimit: 0 } });
+    await app.inject({ method: 'PATCH', url: `/api/v1/sections/${sections[1]}`, headers: t, payload: { askLimit: 5 } });
+    for (const id of sections) await app.inject({ method: 'POST', url: `/api/v1/sections/${id}/draft/accept`, headers: t });
+    let v = (await start({ sectionId: sections[0], source: 'saved', restart: true })).json<View>();
+    expect(v.askLimit).toBe(0);
+    v = (await send(v, { action: 'message', text: 'Why?' })).json<View>();
+    expect(v.asksUsed).toBe(0);
+    expect(v.messages.at(-1)?.text).toContain('asked all the questions');
+    for (let i = 0; i < 3; i++) v = (await send(v, { action: 'skip' })).json<View>();
+    expect(v.section).toMatchObject({ id: sections[1] });
+    expect(v).toMatchObject({ askLimit: 5, asksUsed: 0 });
   });
 });

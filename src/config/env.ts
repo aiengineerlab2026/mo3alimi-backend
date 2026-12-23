@@ -21,6 +21,15 @@ const schema = z
     SUPABASE_URL: z.union([z.url(), z.literal('')]).default(''),
     // Publishable (anon) key. Never a service_role secret. Empty when unused.
     SUPABASE_PUBLISHABLE_KEY: z.string().default(''),
+    // Part videos live in private object storage. supabase = Supabase Storage (needs the server-only secret key);
+    // local = a private folder for development (refused in production).
+    /** Unset: local disk in development, Supabase Storage in production (missing credentials until the key is set). */
+    MEDIA_STORAGE: z.enum(['supabase', 'local']).optional(),
+    // Server-only Supabase secret key, used only for Storage. Never sent to the browser, logs or prompts.
+    SUPABASE_SECRET_KEY: z.string().default(''),
+    MEDIA_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('part-videos'),
+    MEDIA_LOCAL_DIR: z.string().default('.data/media'),
+    MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(2048).default(500),
     // Supabase: use the direct connection (IPv6) or the shared pooler in *session* mode (port 5432, IPv4).
     DATABASE_URL: z.string().default('postgres://mo3alimi:mo3alimi_dev_only@127.0.0.1:5433/mo3alimi'),
     // verify = TLS with certificate verification (Supabase: set DATABASE_CA_CERT to the downloaded CA file).
@@ -56,6 +65,9 @@ const schema = z
       if (origin === '*' || (env.NODE_ENV === 'production' && !origin.startsWith('https://'))) {
         ctx.addIssue({ code: 'custom', path: ['CORS_ORIGINS'], message: `Disallowed origin: ${origin}` });
       }
+    }
+    if (env.NODE_ENV === 'production' && env.MEDIA_STORAGE === 'local') {
+      ctx.addIssue({ code: 'custom', path: ['MEDIA_STORAGE'], message: 'Production stores media in object storage (supabase), never on local disk' });
     }
     if (Boolean(env.SUPABASE_URL) !== Boolean(env.SUPABASE_PUBLISHABLE_KEY)) {
       ctx.addIssue({

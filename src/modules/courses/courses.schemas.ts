@@ -68,24 +68,85 @@ export const putReferencesBody = z.object({ references: referenceList, sourceMod
 
 // '' inherits the course audience; otherwise a real description.
 const sectionAudience = text(500).refine((s) => s === '' || s.length >= 3, { error: 'Describe the audience in at least 3 characters, or leave it empty to use the course audience' });
+/** Extra AI questions a learner may ask in a section, not counting CHECK / scored answers. */
+export const ASK_LIMIT_DEFAULT = 20;
+export const ASK_LIMIT_MAX = 100;
+const askLimitField = z.number().int().min(0).max(ASK_LIMIT_MAX);
+
 export const createSectionBody = z.object({
   title: text(200).default(''),
   targetAudience: sectionAudience.default(''),
   audienceOverride: audienceOverride.default({}),
   description: text(6000).default(''),
+  /** Optional flowchart in teacher shorthand (`Node: description` and `A -> B`). */
+  teacherFlow: text(4000).default(''),
+  /** Optional teaching story or mechanism the lesson must follow. */
+  teacherStory: text(4000).default(''),
+  /** Extra AI questions a student may ask (not answers to “Is that clear?”). */
+  askLimit: askLimitField.default(ASK_LIMIT_DEFAULT),
   references: referenceList.default([]),
   sourceMode: z.enum(SOURCE_MODES).optional(),
   autoAssessment: z.boolean().default(false),
 });
+export const sectionAssistBody = z.object({
+  task: z.enum(['flow', 'story']),
+  description: text(6000).default(''),
+  documentIds: z.array(z.uuid()).max(10).default([]),
+  sourceMode: z.enum(SOURCE_MODES).optional(),
+  /** Reviewed flow text, used when drafting the teaching story. */
+  flowText: text(4000).default(''),
+});
+export const sectionAssistView = z.object({ text: z.string().max(4000) });
+/** LLM draft of a teacher-reviewed flowchart (labels, not stored ids). */
+export const flowAssistSchema = z.object({
+  title: z.string().min(1).max(120),
+  kind: z.enum(['flowchart', 'architecture', 'timeline', 'mindmap', 'decision_tree', 'relationship']).default('flowchart'),
+  nodes: z.array(z.object({ label: z.string().min(1).max(80), description: z.string().min(1).max(400) })).min(2).max(16),
+  edges: z.array(z.object({ from: z.string().min(1).max(80), to: z.string().min(1).max(80), label: z.string().max(60).default('') })).max(32).default([]),
+});
+export const storyAssistSchema = z.object({ story: z.string().min(40).max(4000) });
 export const updateSectionBody = z.object({
   title: text(200).optional(),
   targetAudience: sectionAudience.optional(),
   audienceOverride: audienceOverride.optional(),
   description: text(6000).optional(),
   summary: text(2000).optional(),
+  askLimit: askLimitField.optional(),
 });
 
 export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
+
+export const NOTE_ITEM_KINDS = ['note', 'part', 'diagram', 'chart', 'image', 'page'] as const;
+export const NOTE_SVG_MAX = 700_000;
+const SVG_UNSAFE = /<script[\s/>]|\bon[a-z]{1,32}\s*=|javascript\s*:|<iframe[\s/>]|<object[\s/>]|<embed[\s/>]|<link[\s/>]/i;
+
+/** SVG clips are stored as markup and shown as images — reject scriptable payloads. */
+export function isSafeSvg(s: string) {
+  const t = s.trim();
+  if (t.length < 11 || t.length > NOTE_SVG_MAX) return false;
+  const head = t.slice(0, 180).toLowerCase();
+  if (!head.includes('<svg')) return false;
+  if (!head.startsWith('<svg') && !head.startsWith('<?xml')) return false;
+  return !SVG_UNSAFE.test(t);
+}
+
+export const noteItem = z.object({
+  id: z.uuid(),
+  kind: z.enum(NOTE_ITEM_KINDS),
+  title: text(200),
+  text: text(20_000),
+  svg: z.string().max(NOTE_SVG_MAX).refine(isSafeSvg, { error: 'Invalid svg' }).optional(),
+});
+/** Private lesson notes for the caller; panel clips may include a sanitized SVG image. */
+const lessonNotesShape = z.object({
+  text: z.string().max(20_000),
+  items: z.array(noteItem).max(40),
+});
+export const lessonNotesBody = lessonNotesShape.refine((n) => n.items.reduce((sum, item) => sum + (item.svg?.length ?? 0), 0) <= 1_500_000, {
+  error: 'Notes images are too large',
+  path: ['items'],
+});
+export const lessonNotesView = lessonNotesShape;
 
 const optionSchema = z.object({ id: z.string().regex(/^[a-z0-9]{1,8}$/), text: text(500).min(1).overwrite(stripGeometricShapes) });
 
@@ -151,6 +212,7 @@ export const sectionView = z.object({
   autoAssessment: z.boolean(),
   contextWarning: z.string().nullable(),
   phase: z.string().nullable().optional(), // generation phase while status = generating
+  askLimit: z.number().int(),
   references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int(), showDuringExplanation: z.boolean() })),
   partCount: z.number().int(),
   updatedAt: z.date(),
@@ -167,6 +229,8 @@ export const teacherPartView = z.object({
   id: z.uuid(),
   sectionId: z.uuid(),
   position: z.number().int(),
+  /** Stable across drafts, reordering and regeneration; part videos attach to it. */
+  partKey: z.string(),
   type: z.enum(PART_TYPES),
   title: z.string().overwrite(stripGeometricShapes),
   content: z.string().overwrite(stripGeometricShapes),
@@ -327,6 +391,9 @@ export const sectionPlanSchema = z.preprocess(
 );
 export type SectionPlan = z.output<typeof sectionPlanSchema>;
 
+/** A part's stable key (see teaching_parts.part_key). Server-normalised: missing or duplicate keys get new ones. */
+export const partKey = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
+
 /** A generated plan awaiting review (teacher-only). Citations are already resolved to source labels. */
 export const sectionDraftView = z.object({
   title: z.string(),
@@ -336,7 +403,7 @@ export const sectionDraftView = z.object({
   suggestedAssessments: z.array(z.string()),
   // Drafts stored before attachmentRequired existed read as false.
   // Drafts stored before the tutor redesign read with no adaptation links and no storyline.
-  parts: z.array(genPart.extend({ attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null), material: partMaterial.default(null) })),
+  parts: z.array(genPart.extend({ key: partKey.optional(), attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null), material: partMaterial.default(null) })),
   diagrams: z.array(sectionDiagramSchema).max(6).default([]),
   storyline: z.string().default(''),
   contextWarning: z.string().nullable(),
@@ -346,6 +413,7 @@ export const sectionDraftView = z.object({
 export type SectionDraft = z.output<typeof sectionDraftView>;
 
 const editPart = genPart.extend({
+  key: partKey.optional(),
   title: text(200).min(1),
   content: text(8000).min(1),
   narration: text(4000).default(''),

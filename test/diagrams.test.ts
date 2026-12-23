@@ -126,7 +126,7 @@ describe('section diagrams', () => {
       durationMinutes: 20,
       suggestedAssessments: [],
       diagrams: [flow],
-      parts: [part('introduction', { diagramFocus: { diagramId: 'cycle', nodes: ['evap'], edges: [], cues: [] } }), part('concept'), part('summary')],
+      parts: [part('introduction', { diagramFocus: { diagramId: 'cycle', nodes: ['evap', 'rain'], edges: [], cues: [] } }), part('concept'), part('summary')],
     };
     const { app, queue, t, course } = await setup(plan);
     const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
@@ -160,7 +160,7 @@ describe('section diagrams', () => {
       durationMinutes: 20,
       suggestedAssessments: [],
       diagrams: [flow],
-      parts: [part('introduction'), part('concept'), part('summary')],
+      parts: [part('introduction', { diagramFocus: { diagramId: 'cycle', nodes: ['evap', 'rain'], edges: [], cues: [] } }), part('concept'), part('summary')],
     };
     const { app, queue, t, course } = await setup(plan, (req) => {
       if (req.system === DIAGRAM_REGENERATE_SYSTEM_PROMPT) {
@@ -174,5 +174,42 @@ describe('section diagrams', () => {
     await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t });
     const next = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/diagrams/cycle/regenerate`, headers: t })).json<Detail>();
     expect(next.diagrams[0]).toMatchObject({ id: 'cycle', title: 'Redrawn cycle' });
+  });
+
+  it('keeps the teacher flowchart and drops a generated duplicate of the same kind', async () => {
+    const plan = {
+      title: 'Water',
+      summary: 's',
+      objectives: ['o'],
+      durationMinutes: 20,
+      suggestedAssessments: [],
+      diagrams: [flow],
+      parts: [
+        part('introduction', { diagramFocus: { diagramId: 'flow', nodes: ['evaporation'], edges: [], cues: [{ at: 0, nodes: ['evaporation'], edges: [] }] } }),
+        part('concept', { diagramFocus: { diagramId: 'flow', nodes: ['rain'], edges: [], cues: [] } }),
+        part('summary'),
+      ],
+    };
+    const { app, queue, t, course } = await setup(plan);
+    const section = (
+      await app.inject({
+        method: 'POST',
+        url: `/api/v1/courses/${course.id}/sections`,
+        headers: t,
+        payload: {
+          description: 'Teach the water cycle in everyday terms for the class.',
+          teacherFlow: `Evaporation: water turns into vapor
+Rain: vapor falls as rain
+Evaporation -> Rain: cools`,
+          teacherStory: 'Follow a drop of water from the sea to the cloud and back.',
+        },
+      })
+    ).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    await queue.idle();
+    const review = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    expect(review.draft?.diagrams.map((d) => d.id)).toEqual(['flow']);
+    expect(review.draft?.parts.map((p) => p.diagramFocus?.diagramId ?? null)).toEqual(['flow', 'flow', null]);
+    expect(review.draft?.parts[0]?.diagramFocus?.nodes).toEqual(['evaporation']);
   });
 });

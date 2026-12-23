@@ -148,6 +148,34 @@
       "when": 1798037326616,
       "tag": "0020_voice_engine",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798042653177,
+      "tag": "0021_part_videos",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1798051200000,
+      "tag": "0022_teacher_flow_story",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798059000000,
+      "tag": "0023_section_ask_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798059600000,
+      "tag": "0024_lesson_notes",
+      "breakpoints": true
     }
   ]
 }

@@ -2,12 +2,14 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { SectionDiagram } from '../courses/diagrams.js';
 import type { Db } from '../../db/client.js';
-import { learningMessages, learningSessions } from '../../db/schema.js';
+import { learningMessages, learningSessions, learningVideoProgress } from '../../db/schema.js';
 import { AppError } from '../../shared/http/errors.js';
 import type { AiService } from '../ai/ai.service.js';
 import type { CoursesService, LearningPart } from '../courses/courses.service.js';
+import type { VideosService } from '../courses/videos.service.js';
+import { ASK_CAP, countsAsAsk } from './tutoring.ask.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
-import { learnerMemory, MAX_ATTEMPTS, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody } from './tutoring.schemas.js';
+import { learnerMemory, MAX_ATTEMPTS, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
 
 /** The signed-in user; `displayName` is only used to personalise what is shown, never sent to the model. */
 type Owner = { id: string; displayName?: string };
@@ -26,17 +28,39 @@ const neutralize = (s: string, max = 2000) => s.replace(/</g, '‹').slice(0, ma
 const DONE = { ar: 'أحسنت! لقد أنهيت هذا الدرس. 🎉', en: 'Well done, you have finished this lesson! 🎉' };
 const PART_DONE = { ar: 'انتهت معاينة هذا الجزء.', en: 'That is the end of this part.' };
 /** Asked after every explanation part; question parts already end with their own question. */
+const VIDEO = { ar: 'شاهد هذا الفيديو القصير قبل أن ننتقل.', en: 'Watch this short video before we move on.' };
+/** Watching this share of a video counts as completing it (people skip end credits). */
+const COMPLETE_SHARE = 0.9;
 const CHECK = { ar: 'هل الفكرة واضحة؟', en: 'Is that clear?' };
 
 /**
  * The live tutor: one engine for teacher previews and (once enrolment exists) real learners.
  * Session position, memory and progression are decided here; the model only proposes.
  */
-export function createTutoringService(db: Db, ai: AiService, courses: CoursesService) {
+export function createTutoringService(db: Db, ai: AiService, courses: CoursesService, videos?: VideosService) {
   async function ownSession(owner: Owner, id: string) {
     const [s] = await db.select().from(learningSessions).where(and(eq(learningSessions.id, id), eq(learningSessions.userId, owner.id))).limit(1);
     if (!s) throw notFound();
     return s;
+  }
+
+  /** The current part's ready video and this session's progress on it. */
+  async function currentVideo(s: Session, ctx: Context) {
+    const p = ctx.parts[s.partIndex];
+    const v = p && videos ? (await videos.forSection(ctx.section.id)).get(p.key) : undefined;
+    if (!v) return null;
+    const [prog] = await db.select().from(learningVideoProgress).where(and(eq(learningVideoProgress.sessionId, s.id), eq(learningVideoProgress.videoId, v.id))).limit(1);
+    return { id: v.id, required: v.required, hasCaptions: !!v.captionsVtt, position: prog?.positionSeconds ?? 0, completed: prog?.completed ?? false, failed: prog?.failed ?? false };
+  }
+
+  /** After a part is understood: show its video first (once), else advance. */
+  async function finishPart(owner: Owner, s: Session, ctx: Context): Promise<{ s: Session; ctx: Context }> {
+    if (!s.videoStage && (await currentVideo(s, ctx))) {
+      const [next] = await db.update(learningSessions).set({ videoStage: true, attempts: 0, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+      await addMessage(must(next), { role: 'tutor', text: VIDEO[ctx.course.language] });
+      return { s: must(next), ctx };
+    }
+    return advance(owner, s, ctx);
   }
 
   const partMessage = (p: LearningPart) => [p.content.trim(), p.question ? `**${p.question.trim()}**` : ''].filter(Boolean).join('\n\n');
@@ -59,6 +83,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const c = ctx ?? (await courses.learningContext(owner, s.sectionId, s.source as 'draft' | 'saved'));
     const msgs = await db.select().from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(VIEW_MESSAGES);
     const p = s.status === 'active' ? c.parts[s.partIndex] : undefined;
+    const video = p ? await currentVideo(s, c) : null;
     return {
       id: s.id,
       voice: await ai.narrationVoice(),
@@ -79,11 +104,15 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
             options: p.options?.map((o) => ({ id: o.id, text: o.text })) ?? null,
             visuals: p.visuals,
             diagramFocus: focusOf(p),
+            video,
           }
         : null,
+      videoStage: !!video && s.videoStage,
       syllabus: c.outline.map((o) => ({ id: o.id, title: o.title, parts: o.partTitles })),
       attempts: s.attempts,
       maxAttempts: MAX_ATTEMPTS,
+      askLimit: s.askLimit,
+      asksUsed: s.asks,
       diagrams: c.diagrams,
       messages: msgs.reverse().map((m) => {
         const h = storedHighlight(m.highlights);
@@ -97,12 +126,12 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   /** Next part, else the next section that has saved parts (previews of a draft continue into saved sections), else finished. */
   async function advance(owner: Owner, s: Session, ctx: Context): Promise<{ s: Session; ctx: Context }> {
     if (s.onlyPart !== null) {
-      const [done] = await db.update(learningSessions).set({ status: 'finished', attempts: 0, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+      const [done] = await db.update(learningSessions).set({ status: 'finished', attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
       await addMessage(must(done), { role: 'tutor', text: PART_DONE[ctx.course.language] });
       return { s: must(done), ctx };
     }
     if (s.partIndex + 1 < ctx.parts.length) {
-      const [next] = await db.update(learningSessions).set({ partIndex: s.partIndex + 1, attempts: 0, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+      const [next] = await db.update(learningSessions).set({ partIndex: s.partIndex + 1, attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
       await present(must(next), ctx);
       return { s: must(next), ctx };
     }
@@ -110,11 +139,15 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const following = ctx.outline.slice(at + 1).find((o) => o.partTitles.length);
     if (following) {
       const nextCtx = await courses.learningContext(owner, following.id, 'saved');
-      const [next] = await db.update(learningSessions).set({ sectionId: following.id, source: 'saved', partIndex: 0, attempts: 0, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+      const [next] = await db
+        .update(learningSessions)
+        .set({ sectionId: following.id, source: 'saved', partIndex: 0, attempts: 0, videoStage: false, asks: 0, askLimit: nextCtx.section.askLimit, updatedAt: new Date() })
+        .where(eq(learningSessions.id, s.id))
+        .returning();
       await present(must(next), nextCtx);
       return { s: must(next), ctx: nextCtx };
     }
-    const [done] = await db.update(learningSessions).set({ status: 'finished', attempts: 0, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+    const [done] = await db.update(learningSessions).set({ status: 'finished', attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
     await addMessage(must(done), { role: 'tutor', text: DONE[ctx.course.language] });
     return { s: must(done), ctx };
   }
@@ -156,7 +189,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         ? `<diagrams>\n${ctx.diagrams
             .map(
               (d) =>
-                `<diagram id="${d.id}" kind="${d.kind}"${d.id === p.diagramFocus?.diagramId ? ' current="true"' : ''} title="${neutralize(d.title, 120).replace(/"/g, "'")}">\n${d.nodes.map((n) => `node ${n.id} [${n.type}]: ${neutralize(n.label, 80)}${n.description ? ` — ${neutralize(n.description, 160)}` : ''}`).join('\n')}\n${d.edges.map((e) => `edge ${e.id}: ${e.from} → ${e.to}${e.label ? ` (${neutralize(e.label, 60)})` : ''}`).join('\n')}${d.kind === 'chart' ? `\nseries: ${d.series.map((x) => `${neutralize(x.name, 40)}: ${x.points.map((pt) => `${neutralize(pt.label, 40)}=${pt.value}`).join(', ')}`).join(' | ')}` : ''}\n</diagram>`,
+                `<diagram id="${d.id}" kind="${d.kind}"${d.id === p.diagramFocus?.diagramId ? ' current="true"' : ''} title="${neutralize(d.title, 120).replace(/"/g, "'")}">\n${d.nodes.map((n) => `node ${n.id} [${n.type}]: ${neutralize(n.label, 80)}${n.description ? ` — ${neutralize(n.description, 160)}` : ''}${(['purpose', 'input', 'output', 'example'] as const).map((k) => (n[k] ? `; ${k}: ${neutralize(n[k], 160)}` : '')).join('')}`).join('\n')}\n${d.edges.map((e) => `edge ${e.id}: ${e.from} → ${e.to}${e.label ? ` (${neutralize(e.label, 60)})` : ''}`).join('\n')}${d.kind === 'chart' ? `\nseries: ${d.series.map((x) => `${neutralize(x.name, 40)}: ${x.points.map((pt) => `${neutralize(pt.label, 40)}=${pt.value}`).join(', ')}`).join(' | ')}` : ''}\n</diagram>`,
             )
             .join('\n')}\n</diagrams>${p.diagramFocus ? `\n<current_part_highlights>${p.diagramFocus.nodes.join(', ')}</current_part_highlights>` : ''}`
         : '',
@@ -191,7 +224,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         await db.delete(learningSessions).where(scope);
         const [s] = await db
           .insert(learningSessions)
-          .values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, sectionId: ctx.section.id, partIndex: input.part, onlyPart: input.part })
+          .values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, sectionId: ctx.section.id, partIndex: input.part, onlyPart: input.part, askLimit: ctx.section.askLimit, asks: 0 })
           .returning();
         await present(must(s), ctx);
         return view(owner, must(s), ctx);
@@ -207,13 +240,39 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
           .limit(1);
         if (existing) return view(owner, existing, ctx);
       }
-      const [s] = await db.insert(learningSessions).values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, sectionId: ctx.section.id }).returning();
+      const [s] = await db.insert(learningSessions).values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, sectionId: ctx.section.id, askLimit: ctx.section.askLimit, asks: 0 }).returning();
       await present(must(s), ctx);
       return view(owner, must(s), ctx);
     },
 
     async get(owner: Owner, id: string) {
       return view(owner, await ownSession(owner, id));
+    },
+
+    /** Playback progress for the current part's video (resume position; completion is decided here, not by the client's word alone). */
+    async videoProgress(owner: Owner, id: string, input: z.output<typeof videoProgressBody>) {
+      const s = await ownSession(owner, id);
+      if (s.status !== 'active') throw notFound();
+      const ctx = await courses.learningContext(owner, s.sectionId, s.source as 'draft' | 'saved');
+      const v = await currentVideo(s, ctx);
+      if (!v || v.id !== input.videoId) throw notFound();
+      const position = input.duration ? Math.min(input.position, input.duration) : input.position;
+      const completed = input.event === 'ended' || (input.duration > 0 && position >= input.duration * COMPLETE_SHARE);
+      const failed = input.event === 'failed';
+      await db
+        .insert(learningVideoProgress)
+        .values({ sessionId: s.id, videoId: v.id, positionSeconds: position, durationSeconds: input.duration, completed, failed })
+        .onConflictDoUpdate({
+          target: [learningVideoProgress.sessionId, learningVideoProgress.videoId],
+          set: {
+            positionSeconds: position,
+            durationSeconds: input.duration,
+            completed: sql`${learningVideoProgress.completed} OR ${completed}`,
+            failed: sql`${learningVideoProgress.failed} OR ${failed}`,
+            updatedAt: new Date(),
+          },
+        });
+      return view(owner, s, ctx);
     },
 
     async remove(owner: Owner, id: string) {
@@ -228,19 +287,37 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       if (seen) return view(owner, current);
       if (current.status !== 'active') throw new AppError(409, 'SESSION_FINISHED', 'This lesson is finished; restart to learn it again');
       // Claim the turn: overlapping or stale requests lose here, before any model call.
-      const [s] = await db
+      const [claimed] = await db
         .update(learningSessions)
         .set({ version: sql`${learningSessions.version} + 1`, updatedAt: new Date() })
         .where(and(eq(learningSessions.id, current.id), eq(learningSessions.version, input.version)))
         .returning();
-      if (!s) throw new AppError(409, 'STALE_TURN', 'The lesson moved on; reload it');
+      if (!claimed) throw new AppError(409, 'STALE_TURN', 'The lesson moved on; reload it');
+      let s = claimed;
       let ctx = await courses.learningContext(owner, s.sectionId, s.source as 'draft' | 'saved');
       // The draft may have shrunk since the last turn.
       if (!ctx.parts[s.partIndex]) return view(owner, (await advance(owner, { ...s, partIndex: ctx.parts.length - 1 }, ctx)).s);
       const label = input.text ?? input.action;
+      const isAsk = countsAsAsk(input.action, input.text, ctx.parts[s.partIndex]);
+      if (isAsk && s.asks >= s.askLimit) {
+        await addMessage(s, { role: 'learner', text: label, clientTurnId: input.turnId });
+        await addMessage(s, { role: 'tutor', text: ASK_CAP[ctx.course.language] });
+        return view(owner, s, ctx);
+      }
       await addMessage(s, { role: 'learner', text: label, clientTurnId: input.turnId });
+      if (isAsk) {
+        const [bumped] = await db.update(learningSessions).set({ asks: sql`${learningSessions.asks} + 1`, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+        s = must(bumped);
+      }
 
       if (input.action === 'skip' || input.action === 'understood') {
+        const out = await finishPart(owner, s, ctx);
+        return view(owner, out.s, out.ctx);
+      }
+      if (input.action === 'video_continue' || input.action === 'video_skip') {
+        // A required video must be watched; one the browser could not play never blocks the lesson.
+        const v = s.videoStage ? await currentVideo(s, ctx) : null;
+        if (v?.required && !v.completed && !v.failed) throw new AppError(409, 'VIDEO_REQUIRED', 'Watch the video before moving on');
         const out = await advance(owner, s, ctx);
         return view(owner, out.s, out.ctx);
       }
@@ -273,7 +350,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .where(eq(learningSessions.id, s.id))
         .returning();
       let next = must(saved);
-      if (moveOn) ({ s: next, ctx } = await advance(owner, next, ctx));
+      if (moveOn) ({ s: next, ctx } = await finishPart(owner, next, ctx));
       return view(owner, next, ctx);
     },
   };

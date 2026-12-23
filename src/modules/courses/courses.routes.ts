@@ -7,6 +7,8 @@ import {
   recommendAudienceBody,
   createPartBody,
   createSectionBody,
+  sectionAssistBody,
+  sectionAssistView,
   documentView,
   jobView,
   putReferencesBody,
@@ -16,6 +18,8 @@ import {
   updateCourseBody,
   updatePartBody,
   updateSectionBody,
+  lessonNotesBody,
+  lessonNotesView,
   putDraftBody,
   sectionDraftView,
   tutorAdaptation,
@@ -82,6 +86,11 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
   });
 
   /* sections */
+  app.post(
+    '/courses/:id/section-assist',
+    { config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: sectionAssistBody, response: { 200: sectionAssistView } } },
+    (req) => courses.assistSection(requireUser(req), req.params.id, req.body),
+  );
   app.post('/courses/:id/sections', { config: teacher, schema: { tags, params: idParam, body: createSectionBody, response: { 201: sectionView } } }, async (req, reply) =>
     reply.code(201).send(await courses.createSection(requireUser(req), req.params.id, req.body)),
   );
@@ -96,6 +105,18 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
   );
   app.patch('/sections/:id', { config: teacher, schema: { tags, params: idParam, body: updateSectionBody, response: { 200: sectionView } } }, (req) =>
     courses.updateSection(requireUser(req), req.params.id, req.body),
+  );
+  app.get('/sections/:id/notes', { config: teacher, schema: { tags, params: idParam, response: { 200: lessonNotesView } } }, (req) =>
+    courses.getNotes(requireUser(req), req.params.id),
+  );
+  app.put(
+    '/sections/:id/notes',
+    {
+      config: { ...teacher, rateLimit: { max: 30, timeWindow: '1 minute' } },
+      bodyLimit: 2 * 1024 * 1024,
+      schema: { tags, params: idParam, body: lessonNotesBody, response: { 200: lessonNotesView } },
+    },
+    (req) => courses.putNotes(requireUser(req), req.params.id, req.body),
   );
   app.delete('/sections/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
     await courses.deleteSection(requireUser(req), req.params.id);

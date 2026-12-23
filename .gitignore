@@ -11,5 +11,6 @@ coverage/
 *.key
 
 # misc
+.data/
 .DS_Store
 npm-debug.log*

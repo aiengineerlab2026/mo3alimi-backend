@@ -51,6 +51,10 @@ export const diagramNodeSchema = z.object({
   type: z.enum(NODE_TYPES).default('process'),
   icon: z.enum(NODE_ICONS).nullable().default(null),
   group: z.string().max(40).default('').describe('Optional group, layer or swimlane label shared by related nodes (e.g. "Offline indexing"). Empty when none.'),
+  purpose: z.string().max(200).default('').describe('Why this element exists, in one short sentence. Empty when obvious.'),
+  input: z.string().max(200).default('').describe('What goes into it, when it transforms something. Empty otherwise.'),
+  output: z.string().max(200).default('').describe('What comes out of it, when it transforms something. Empty otherwise.'),
+  example: z.string().max(200).default('').describe('A concrete example from the lesson scenario. Empty when none fits.'),
 });
 export const diagramEdgeSchema = z.object({
   id: z.string().min(1).max(40),
@@ -202,7 +206,20 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
       if (!label) return [];
       const nid = uniqueId(n.id, nodeUsed, `n${j + 1}`);
       nodeMap.set(n.id, nid);
-      return [{ id: nid, label, description: diagramText(n.description, 400), type: n.type, icon: n.icon, group: diagramText(n.group, 40) }];
+      return [
+        {
+          id: nid,
+          label,
+          description: diagramText(n.description, 400),
+          type: n.type,
+          icon: n.icon,
+          group: diagramText(n.group, 40),
+          purpose: diagramText(n.purpose, 200),
+          input: diagramText(n.input, 200),
+          output: diagramText(n.output, 200),
+          example: diagramText(n.example, 200),
+        },
+      ];
     });
     nodeMaps.set(id, nodeMap);
     const edgeUsed = new Set<string>();
@@ -274,6 +291,38 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
   });
 
   return { diagrams: remapped, parts: nextParts };
+}
+
+type Focused = { diagramFocus?: DiagramFocus | null };
+
+/** Per node/flow diagram, the nodes no part explains (not in any part's focus or cues). Notes are annotations and exempt. */
+export function unmappedNodes(diagrams: readonly SectionDiagram[], parts: readonly Focused[]) {
+  const used = new Map<string, Set<string>>();
+  for (const f of parts.map((p) => p.diagramFocus)) {
+    if (!f) continue;
+    const ids = used.get(f.diagramId) ?? new Set<string>();
+    for (const n of [...f.nodes, ...f.cues.flatMap((c) => c.nodes)]) ids.add(n);
+    used.set(f.diagramId, ids);
+  }
+  return diagrams
+    .filter((d) => d.kind !== 'chart')
+    .map((d) => ({ diagramId: d.id, nodes: d.nodes.filter((n) => n.type !== 'note' && !used.get(d.id)?.has(n.id)).map((n) => n.id) }))
+    .filter((x) => x.nodes.length);
+}
+
+/** Drops nodes no part explains (and their edges); a diagram left with fewer than 2 nodes goes, and parts lose focus on it. */
+export function pruneUnmapped<P extends Focused>(diagrams: SectionDiagram[], parts: P[]): { diagrams: SectionDiagram[]; parts: P[] } {
+  const gone = new Map(unmappedNodes(diagrams, parts).map((x) => [x.diagramId, new Set(x.nodes)]));
+  if (!gone.size) return { diagrams, parts };
+  const kept = diagrams.flatMap((d) => {
+    const g = gone.get(d.id);
+    if (!g) return [d];
+    const nodes = d.nodes.filter((n) => !g.has(n.id));
+    if (nodes.length < 2) return [];
+    const ids = new Set(nodes.map((n) => n.id));
+    return [{ ...d, nodes, edges: d.edges.filter((e) => ids.has(e.from) && ids.has(e.to)) }];
+  });
+  return { diagrams: kept, parts: parts.map((p) => ({ ...p, diagramFocus: bindFocus(p.diagramFocus, kept) })) };
 }
 
 export function readDiagrams(v: unknown): SectionDiagram[] {

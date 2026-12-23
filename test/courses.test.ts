@@ -2,6 +2,12 @@ import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { courseSections, jobs, llmSettings } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
+import {
+  SECTION_FLOW_ASSIST_SYSTEM_PROMPT,
+  SECTION_GENERATION_SYSTEM_PROMPT,
+  SECTION_STORY_ASSIST_SYSTEM_PROMPT,
+  SECTION_STORYLINE_SYSTEM_PROMPT,
+} from '../src/modules/courses/section-generation-prompts.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { createUser, db, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
 
@@ -85,6 +91,7 @@ describe('course builder: authorization', () => {
       ['PATCH', `/api/v1/courses/${course.id}`, { title: 'hijack' }],
       ['DELETE', `/api/v1/courses/${course.id}`],
       ['POST', `/api/v1/courses/${course.id}/sections`, { targetAudience: 'anyone' }],
+      ['POST', `/api/v1/courses/${course.id}/section-assist`, { task: 'flow', description: 'Teach something interesting' }],
       ['GET', `/api/v1/sections/${section.id}`],
       ['POST', `/api/v1/sections/${section.id}/generate`],
       ['POST', `/api/v1/sections/${section.id}/draft/accept`],
@@ -361,5 +368,182 @@ describe('course builder: sections and generation', () => {
     const p2 = (await app.inject({ method: 'GET', url: `/api/v1/courses?limit=2&cursor=${p1.nextCursor}`, headers: t })).json<{ items: unknown[]; nextCursor: null }>();
     expect(p2.items).toHaveLength(1);
     expect(p2.nextCursor).toBeNull();
+  });
+});
+
+describe('course builder: teacher flow and story', () => {
+  const flowText = `Query: the learner's question
+Index: stored chunks
+Query -> Index: retrieve`;
+
+  it('rejects an incomplete flow and stores a reviewed one as the section diagram', async () => {
+    const { app, t } = await setup();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    expect((await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach retrieval with a simple lookup.', teacherFlow: 'Only one: idea' } })).json<{ error: { code: string } }>().error.code).toBe('INVALID_FLOW');
+    expect((await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach retrieval with a simple lookup.', teacherFlow: 'Query -> Index' } })).json<{ error: { code: string } }>().error.code).toBe('FLOW_NEEDS_DESCRIPTIONS');
+    const created = await app.inject({
+      method: 'POST',
+      url: `/api/v1/courses/${course.id}/sections`,
+      headers: t,
+      payload: { description: 'Teach retrieval with a simple lookup.', teacherFlow: flowText, teacherStory: 'A student asks, then we find the matching note.' },
+    });
+    expect(created.statusCode).toBe(201);
+    const section = created.json<{ id: string }>();
+    const detail = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<{ diagrams: { id: string; nodes: { label: string; description: string }[] }[] }>();
+    expect(detail.diagrams[0]?.id).toBe('flow');
+    expect(detail.diagrams[0]?.nodes.map((n) => n.label)).toEqual(['Query', 'Index']);
+    expect(detail.diagrams[0]?.nodes.every((n) => n.description)).toBe(true);
+  });
+
+  it('uses the teacher story instead of an extra storyline call', async () => {
+    const { app, t, queue, provider } = await setup();
+    await activate();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    const section = (await app.inject({
+      method: 'POST',
+      url: `/api/v1/courses/${course.id}/sections`,
+      headers: t,
+      payload: { description: 'Teach retrieval with a simple lookup.', teacherFlow: flowText, teacherStory: 'A student asks a question and we find the matching note in the index.' },
+    })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    await queue.idle();
+    expect(provider.pipelineCalls.some((c) => c.system === SECTION_STORYLINE_SYSTEM_PROMPT)).toBe(false);
+    const gen = provider.calls.find((c) => (c as LlmRequest).system === SECTION_GENERATION_SYSTEM_PROMPT) as LlmRequest | undefined;
+    expect(gen?.messages[0]?.content).toContain('<teacher_story>');
+    expect(gen?.messages[0]?.content).toContain('<teacher_flow>');
+    expect(gen?.messages[0]?.content).toContain('<teacher_diagram>');
+  });
+
+  it('drafts flow and story text for the owner to review, and 422s without a topic', async () => {
+    const provider = fakeProvider('gemini-flash', {
+      reply: (req) => {
+        if (req.system === SECTION_FLOW_ASSIST_SYSTEM_PROMPT) {
+          return JSON.stringify({
+            title: 'Lookup',
+            kind: 'flowchart',
+            nodes: [
+              { label: 'Query', description: 'the learner question' },
+              { label: 'Index', description: 'stored chunks' },
+            ],
+            edges: [{ from: 'Query', to: 'Index', label: 'retrieve' }],
+          });
+        }
+        if (req.system === SECTION_STORY_ASSIST_SYSTEM_PROMPT) {
+          return JSON.stringify({ story: 'A student looks something up and the notes return the matching page for that question.' });
+        }
+        return JSON.stringify(VALID_PLAN);
+      },
+    });
+    const app = await makeApp({}, [provider, fakeProvider('gpt-sol', { ready: false })], inlineJobs());
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    await activate();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    expect((await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/section-assist`, headers: t, payload: { task: 'flow' } })).json<{ error: { code: string } }>().error.code).toBe('SECTION_NEEDS_TOPIC');
+    const flow = await app.inject({
+      method: 'POST',
+      url: `/api/v1/courses/${course.id}/section-assist`,
+      headers: t,
+      payload: { task: 'flow', description: 'Teach retrieval with a simple lookup.' },
+    });
+    expect(flow.statusCode).toBe(200);
+    expect(flow.json<{ text: string }>().text).toContain('Query:');
+    expect(flow.json<{ text: string }>().text).toContain('Query -> Index');
+    const story = await app.inject({
+      method: 'POST',
+      url: `/api/v1/courses/${course.id}/section-assist`,
+      headers: t,
+      payload: { task: 'story', description: 'Teach retrieval with a simple lookup.', flowText: flowText },
+    });
+    expect(story.statusCode).toBe(200);
+    expect(story.json<{ text: string }>().text.length).toBeGreaterThan(40);
+    expect((provider.calls[1] as LlmRequest | undefined)?.messages[0]?.content).toContain('<teacher_flow>');
+  });
+
+  it('defaults extra AI questions to 20 and stores a teacher-set limit', async () => {
+    const { app, t } = await setup();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics 10', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    const created = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach inertia with a bus.' } })).json<{ askLimit: number }>();
+    expect(created.askLimit).toBe(20);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach inertia with a bus.', askLimit: 101 } })).statusCode).toBe(400);
+    const custom = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach inertia with a bus.', askLimit: 3 } })).json<{ id: string; askLimit: number }>();
+    expect(custom.askLimit).toBe(3);
+    const patched = (await app.inject({ method: 'PATCH', url: `/api/v1/sections/${custom.id}`, headers: t, payload: { askLimit: 7 } })).json<{ askLimit: number }>();
+    expect(patched.askLimit).toBe(7);
+  });
+});
+
+describe('lesson notes', () => {
+  it('stores private notes for the owner and hides them from everyone else', async () => {
+    const { app, t } = await setup();
+    const { section } = await courseWithSection(app, t);
+    expect((await app.inject({ url: `/api/v1/sections/${section.id}/notes`, headers: t })).json()).toEqual({ text: '', items: [] });
+    const item = { id: '00000000-0000-4000-8000-000000000001', kind: 'part', title: 'Inertia', text: 'Bodies keep moving.' };
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/notes`, headers: t, payload: { text: 'My note', items: [item] } })).statusCode).toBe(200);
+    expect((await app.inject({ url: `/api/v1/sections/${section.id}/notes`, headers: t })).json()).toEqual({ text: 'My note', items: [item] });
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/notes`, headers: t, payload: { text: 'x'.repeat(20_001), items: [] } })).statusCode).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v1/sections/${section.id}/notes`,
+          headers: t,
+          payload: { text: '', items: [{ id: '00000000-0000-4000-8000-000000000003', kind: 'note', title: 'Keep', text: 'Keep' }] },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v1/sections/${section.id}/notes`,
+          headers: t,
+          payload: { text: '', items: [{ id: '00000000-0000-4000-8000-000000000004', kind: 'part', title: 'n', text: 'x'.repeat(20_001) }] },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v1/sections/${section.id}/notes`,
+          headers: t,
+          payload: { text: '', items: Array.from({ length: 41 }, (_, i) => ({ id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, kind: 'part', title: 'n', text: 't' })) },
+        })
+      ).statusCode,
+    ).toBe(400);
+    await createUser('teacher', 'teacher2');
+    expect((await app.inject({ url: `/api/v1/sections/${section.id}/notes`, headers: await login(app, 'teacher2') })).statusCode).toBe(404);
+    await createUser('student', 'student1');
+    expect((await app.inject({ url: `/api/v1/sections/${section.id}/notes`, headers: await login(app, 'student1') })).statusCode).toBe(403);
+  });
+
+  it('stores a panel SVG clip and rejects scriptable markup', async () => {
+    const { app, t } = await setup();
+    const { section } = await courseWithSection(app, t);
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#000"/></svg>';
+    const item = { id: '00000000-0000-4000-8000-000000000002', kind: 'chart', title: 'Bars', text: 'A chart', svg };
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/notes`, headers: t, payload: { text: '', items: [item] } })).statusCode).toBe(200);
+    expect((await app.inject({ url: `/api/v1/sections/${section.id}/notes`, headers: t })).json()).toEqual({ text: '', items: [item] });
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v1/sections/${section.id}/notes`,
+          headers: t,
+          payload: { text: '', items: [{ ...item, svg: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' }] },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: `/api/v1/sections/${section.id}/notes`,
+          headers: t,
+          payload: { text: '', items: [{ ...item, svg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="x" onerror="alert(1)"/></svg>' }] },
+        })
+      ).statusCode,
+    ).toBe(400);
   });
 });

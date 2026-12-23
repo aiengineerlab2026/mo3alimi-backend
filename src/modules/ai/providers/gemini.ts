@@ -126,13 +126,19 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
     modelId,
     voice,
     status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
-    async synthesize(text, signal) {
+    async synthesize(text, signal, language) {
       const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
           contents: [{ parts: [{ text }] }],
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } },
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              languageCode: language === 'ar' ? 'ar-EG' : 'en-US',
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+            },
+          },
         }),
         signal,
       });

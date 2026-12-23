@@ -22,6 +22,9 @@ import { assessmentsRoutes } from './modules/assessments/assessments.routes.js';
 import { generateAssessmentBody } from './modules/assessments/assessments.schemas.js';
 import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/assessments.service.js';
 import { coursesRoutes } from './modules/courses/courses.routes.js';
+import { videosRoutes } from './modules/courses/videos.routes.js';
+import { createVideosService } from './modules/courses/videos.service.js';
+import { localStore, supabaseStore, type ObjectStore } from './shared/storage.js';
 import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
 import { createTutoringService } from './modules/tutoring/tutoring.service.js';
 import { createCoursesService, EXTRACT_JOB, GENERATE_JOB } from './modules/courses/courses.service.js';
@@ -39,6 +42,7 @@ export interface AppDeps {
   embedder?: Embedder;
   speech?: SpeechSynth;
   jobs?: JobQueue; // tests inject an inline runner
+  store?: ObjectStore; // tests inject memoryStore()
 }
 
 /** Composition root. Does not call ready()/listen() so tests can add routes. */
@@ -89,16 +93,20 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     app.addHook('onClose', () => boss.stop());
   }
   // Late-bound: the assessments module depends on courses, and courses asks it for the creation-time assessment.
+  const store =
+    deps.store ??
+    ((env.MEDIA_STORAGE ?? (env.NODE_ENV === 'production' ? 'supabase' : 'local')) === 'supabase' ? supabaseStore(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, env.MEDIA_BUCKET) : localStore(env.MEDIA_LOCAL_DIR));
+  const videos = createVideosService(db, store, env.MEDIA_MAX_VIDEO_MB * 1024 * 1024);
   const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
   const courses = createCoursesService(db, ai, queue, async (owner, sectionId) => {
     if (!late.assessments) throw new Error('assessments service not ready');
     return late.assessments.requestGeneration(owner, sectionId, generateAssessmentBody.parse({}), `section-assessment-${sectionId}`);
-  });
+  }, videos);
   await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
-  const tutoring = createTutoringService(db, ai, courses);
+  const tutoring = createTutoringService(db, ai, courses, videos);
 
   await app.register(helmet, {
     contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
@@ -129,6 +137,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });
+  await app.register(videosRoutes, { prefix: '/api/v1', videos, courses });
   await app.register(tutoringRoutes, { prefix: '/api/v1', tutoring });
   await app.register(assessmentsRoutes, { prefix: '/api/v1', assessments });
   await app.register(promptsRoutes, { prefix: '/api/v1', prompts: createPromptsService(db) });

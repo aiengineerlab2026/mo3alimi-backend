@@ -1,3 +1,4 @@
+import { memoryStore, type ObjectStore } from '../src/shared/storage.js';
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeEach } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
@@ -110,9 +111,9 @@ export function fakeSpeech(opts: { ready?: boolean } = {}) {
   return speech;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech()): Promise<App> {
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store });
   await app.ready();
   return app;
 }

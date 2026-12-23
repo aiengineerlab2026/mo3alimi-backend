@@ -2,7 +2,7 @@ import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { requireUser } from '../../shared/http/access.js';
 import type { TutoringService } from './tutoring.service.js';
-import { sessionView, startSessionBody, turnBody } from './tutoring.schemas.js';
+import { sessionView, startSessionBody, turnBody, videoProgressBody } from './tutoring.schemas.js';
 
 // Teacher previews only for now: student sessions need enrolment, which the platform does not have yet.
 const teacher = { access: { roles: ['teacher'] as const } };
@@ -20,6 +20,11 @@ export const tutoringRoutes: FastifyPluginAsyncZod<{ tutoring: TutoringService }
     '/learning-sessions/:id/turns',
     { config: { ...teacher, rateLimit: { max: 30, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: turnBody, response: { 200: sessionView } } },
     (req) => tutoring.turn(requireUser(req), req.params.id, req.body),
+  );
+  app.post(
+    '/learning-sessions/:id/video',
+    { config: { ...teacher, rateLimit: { max: 60, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: videoProgressBody, response: { 200: sessionView } } },
+    (req) => tutoring.videoProgress(requireUser(req), req.params.id, req.body),
   );
   app.delete('/learning-sessions/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
     await tutoring.remove(requireUser(req), req.params.id);

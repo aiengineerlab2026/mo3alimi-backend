@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { and, asc, between, count, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { Db } from '../../db/client.js';
-import { courseDocuments, courses, courseSections, documentChunks, jobs, sectionReferences, teachingParts, type PartVisual } from '../../db/schema.js';
+import { courseDocuments, courses, courseSections, documentChunks, jobs, lessonNotes, sectionReferences, teachingParts, type PartVisual } from '../../db/schema.js';
 import type { JobQueue } from '../../shared/jobs.js';
 import { AppError, must } from '../../shared/http/errors.js';
 import type { AiService } from '../ai/ai.service.js';
@@ -20,27 +20,36 @@ import {
   type recommendAudienceBody,
   type createPartBody,
   type createSectionBody,
+  type sectionAssistBody,
+  flowAssistSchema,
+  storyAssistSchema,
   type SectionPlan,
   sectionDraftView,
   type SectionDraft,
   type updateCourseBody,
   type updatePartBody,
   type updateSectionBody,
+  type lessonNotesBody,
+  lessonNotesView,
 } from './courses.schemas.js';
 import { AUDIENCE_RECOMMENDATION_SYSTEM, audiencePrompt, audienceRecommendation, audienceRecommendationContent, effectiveAudience, inheritsChange, readAudience, readOverride } from './audience.js';
 import { unpdfRender } from './render.js';
+import type { VideosService } from './videos.service.js';
 import { chunkText, detectKind, extractUnits, IMAGE_MIME, IMAGE_READING_SYSTEM, imageReading, isImage, looksLikeInjection, MAX_DOCUMENTS_PER_COURSE, MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES, type DocKind } from './references.js';
 import {
   DIAGRAM_REGENERATE_SYSTEM_PROMPT,
+  SECTION_FLOW_ASSIST_SYSTEM_PROMPT,
   SECTION_GENERATION_GROUNDING_NONE,
   SECTION_GENERATION_SYSTEM_PROMPT,
   SECTION_REVIEW_SYSTEM_PROMPT,
   SECTION_REVISION_INSTRUCTION,
+  SECTION_STORY_ASSIST_SYSTEM_PROMPT,
   SECTION_STORYLINE_SYSTEM_PROMPT,
   sectionGenerationUserContent,
   TUTOR_SYSTEM_PROMPT,
 } from './section-generation-prompts.js';
-import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramFocusSchema, putDiagramBody, readDiagrams, sectionDiagramSchema, type DiagramFocus, type SectionDiagram } from './diagrams.js';
+import { anchorCues, bindCues, bindDiagrams, bindFocus, pruneUnmapped, unmappedNodes, diagramFocusSchema, putDiagramBody, readDiagrams, sectionDiagramSchema, type DiagramFocus, type SectionDiagram } from './diagrams.js';
+import { missingFlowDescriptions, parseFlowText } from './flow-text.js';
 
 export const GENERATE_JOB = 'section.generate';
 export const EXTRACT_JOB = 'document.extract';
@@ -55,7 +64,7 @@ type Owner = { id: string };
 /** Called after a draft is saved for a section whose teacher asked for an AI assessment (wired to the assessments module). */
 export type DraftAcceptedHook = (owner: Owner, sectionId: string) => Promise<unknown>;
 
-export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onAutoAssessment?: DraftAcceptedHook) {
+export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onAutoAssessment?: DraftAcceptedHook, videos?: VideosService) {
   /* ───── scoped loaders: everything is filtered by owner in SQL; not owned ⇒ 404 ───── */
 
   async function ownCourse(owner: Owner, courseId: string) {
@@ -191,7 +200,25 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     return db.select().from(teachingParts).where(eq(teachingParts.sectionId, sectionId)).orderBy(asc(teachingParts.position));
   }
 
+  /** Every part key in use: saved parts and the draft under review. */
+  async function partKeysOf(sectionId: string) {
+    const [row] = await db.select({ draft: courseSections.draftPlan }).from(courseSections).where(eq(courseSections.id, sectionId)).limit(1);
+    const saved = await db.select({ key: teachingParts.partKey }).from(teachingParts).where(eq(teachingParts.sectionId, sectionId));
+    return new Set<string>([...saved.map((p) => p.key), ...(readDraft(row?.draft)?.parts.map((p) => p.key) ?? [])]);
+  }
+
+  /** Part videos follow their part: once no saved or draft part has the key, the video (and its file) goes. */
+  async function cleanVideos(sectionId: string) {
+    if (videos) await videos.removeOrphans(sectionId, [...(await partKeysOf(sectionId))]);
+  }
+
   return {
+    /** For part videos: the section's part keys (owner-scoped; 404 otherwise). */
+    async partKeys(owner: Owner, sectionId: string) {
+      const { section } = await ownSection(owner, sectionId);
+      return partKeysOf(section.id);
+    },
+
     /**
      * For the tutoring module: what the live tutor may know about a course, built around one section.
      * `parts` are that section's (its draft when source='draft'); other sections appear as an outline only.
@@ -224,6 +251,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           title: (source === 'draft' && draft?.title) || section.title,
           storyline: (source === 'draft' ? draft?.storyline : section.storyline) ?? '',
           objectives: (source === 'draft' ? draft?.objectives : section.objectives) ?? [],
+          askLimit: section.askLimit,
         },
         parts,
         diagrams: (source === 'draft' ? draft?.diagrams : readDiagrams(section.diagrams)) ?? [],
@@ -363,8 +391,43 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       return { ...r, language: r.language === 'unclear' ? null : r.language };
     },
 
+    /** Teacher reviews this text before it is stored on the section and used for generation. */
+    async assistSection(owner: Owner, courseId: string, input: z.output<typeof sectionAssistBody>) {
+      const c = await ownCourse(owner, courseId);
+      const description = input.description.trim();
+      const ids = [...new Set(input.documentIds)];
+      if (description.length < 10 && !ids.length) throw new AppError(422, 'SECTION_NEEDS_TOPIC', 'Describe what this section should teach, or attach documents, before asking AI to draft this');
+      const grounding = await assistGrounding(c.id, ids, input.sourceMode);
+      const audience = audiencePrompt(effectiveAudience(readAudience(c.audience), '', {}));
+      const flow = input.flowText.trim();
+      const user = [
+        `<course language="${c.language}">`,
+        `title: ${c.title}`,
+        c.description ? `description: ${c.description}` : '',
+        '</course>',
+        audience,
+        `<teacher_request>\n${neutralizeTags(description || c.title)}\n</teacher_request>`,
+        flow ? `<teacher_flow>\n${neutralizeTags(flow)}\n</teacher_flow>` : '',
+        grounding,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const caller = { userId: owner.id, feature: 'section_generation' as const };
+      if (input.task === 'flow') {
+        const draft = await ai.generateObject(caller, { system: SECTION_FLOW_ASSIST_SYSTEM_PROMPT, messages: [{ role: 'user', content: user }], temperature: 0.3, maxOutputTokens: 2500 }, flowAssistSchema);
+        const text = [
+          ...draft.nodes.map((n) => `${n.label}: ${n.description}`),
+          ...draft.edges.map((e) => (e.label ? `${e.from} -> ${e.to}: ${e.label}` : `${e.from} -> ${e.to}`)),
+        ].join('\n');
+        return { text: text.slice(0, 4000) };
+      }
+      const draft = await ai.generateObject(caller, { system: SECTION_STORY_ASSIST_SYSTEM_PROMPT, messages: [{ role: 'user', content: user }], temperature: 0.4, maxOutputTokens: 2500 }, storyAssistSchema);
+      return { text: draft.story.slice(0, 4000) };
+    },
+
     async deleteCourse(owner: Owner, courseId: string) {
       await ownCourse(owner, courseId);
+      await videos?.removeFiles({ courseId });
       await db.delete(courses).where(eq(courses.id, courseId));
     },
 
@@ -373,11 +436,30 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     async createSection(owner: Owner, courseId: string, input: z.output<typeof createSectionBody>) {
       const c = await ownCourse(owner, courseId);
       await validateRefs(c.id, input.references);
+      const flowText = input.teacherFlow.trim();
+      const storyText = input.teacherStory.trim();
+      const parsedFlow = flowText ? parseFlowText(flowText) : null;
+      if (flowText && !parsedFlow) throw new AppError(422, 'INVALID_FLOW', 'Describe at least two nodes and connect them with ->');
+      const missing = parsedFlow ? missingFlowDescriptions(parsedFlow) : [];
+      if (missing.length) throw new AppError(422, 'FLOW_NEEDS_DESCRIPTIONS', `Add a short description for: ${missing.join(', ')}`);
       const id = await db.transaction(async (tx) => {
         const [{ n } = { n: 0 }] = await tx.select({ n: count() }).from(courseSections).where(eq(courseSections.courseId, c.id));
         const [s] = await tx
           .insert(courseSections)
-          .values({ courseId: c.id, position: n, title: input.title, targetAudience: input.targetAudience, audienceOverride: input.audienceOverride, description: input.description, sourceMode: modeFor(input.references, input.sourceMode), autoAssessment: input.autoAssessment })
+          .values({
+            courseId: c.id,
+            position: n,
+            title: input.title,
+            targetAudience: input.targetAudience,
+            audienceOverride: input.audienceOverride,
+            description: input.description,
+            sourceMode: modeFor(input.references, input.sourceMode),
+            autoAssessment: input.autoAssessment,
+            teacherFlow: flowText,
+            teacherStory: storyText,
+            askLimit: input.askLimit,
+            diagrams: parsedFlow ? [parsedFlow] : [],
+          })
           .returning({ id: courseSections.id });
         const sid = must(s).id;
         if (input.references.length) await tx.insert(sectionReferences).values(input.references.map((r) => ({ sectionId: sid, ...r })));
@@ -390,7 +472,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     /** Narration audio for text the teacher previews in their own section (quota and per-course cache apply). */
     async speech(owner: Owner, sectionId: string, text: string) {
       const { course } = await ownSection(owner, sectionId);
-      return ai.speech({ userId: owner.id, feature: 'narration' }, course.id, text);
+      return ai.speech({ userId: owner.id, feature: 'narration' }, course.id, text, course.language === 'ar' ? 'ar' : 'en');
     },
 
     async getSection(owner: Owner, sectionId: string) {
@@ -406,6 +488,23 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       };
     },
 
+    /** The caller's private notes on this section. Empty until they write or clip something. */
+    async getNotes(owner: Owner, sectionId: string) {
+      await ownSection(owner, sectionId);
+      const [row] = await db.select({ text: lessonNotes.text, items: lessonNotes.items }).from(lessonNotes).where(and(eq(lessonNotes.userId, owner.id), eq(lessonNotes.sectionId, sectionId))).limit(1);
+      return lessonNotesView.parse({ text: row?.text ?? '', items: row?.items ?? [] });
+    },
+
+    async putNotes(owner: Owner, sectionId: string, input: z.output<typeof lessonNotesBody>) {
+      await ownSection(owner, sectionId);
+      const now = new Date();
+      await db
+        .insert(lessonNotes)
+        .values({ userId: owner.id, sectionId, text: input.text, items: input.items, updatedAt: now })
+        .onConflictDoUpdate({ target: [lessonNotes.userId, lessonNotes.sectionId], set: { text: input.text, items: input.items, updatedAt: now } });
+      return input;
+    },
+
     /** Replaces the saved parts with the reviewed draft. */
     async acceptDraft(owner: Owner, sectionId: string) {
       const { section } = await ownSection(owner, sectionId);
@@ -414,6 +513,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       const draft = readDraft(section.draftPlan) as SectionDraft;
       const bound = bindDiagrams(draft.diagrams, draft.parts.map(keep), { requireChartCitations: false });
       await savePlan(section.id, { ...draft, diagrams: bound.diagrams, parts: bound.parts }, section.title);
+      await cleanVideos(section.id);
       await touchCourse(section.courseId);
       if (section.autoAssessment && onAutoAssessment) {
         // One-shot: cleared only once the assessment is queued, so a failure (e.g. quota) retries on the next save.
@@ -429,12 +529,16 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       // Visuals come from the client here: only the section's shown references survive.
       const { keep } = await allowedVisuals(section.id);
       // The storyline is the generator's, not the client's; adaptation links must point at earlier questions.
-      const storyline = readDraft(section.draftPlan)?.storyline ?? '';
-      const bound = bindDiagrams(plan.diagrams, plan.parts.map(keep), { requireChartCitations: false });
+      const previous = readDraft(section.draftPlan);
+      const storyline = previous?.storyline ?? '';
+      // Keys come back from the client; missing ones (older clients) keep the previous draft's by position.
+      const parts = withKeys(plan.parts, previous?.parts.map((p) => p.key) ?? []);
+      const bound = bindDiagrams(plan.diagrams, parts.map(keep), { requireChartCitations: false });
       await db
         .update(courseSections)
         .set({ draftPlan: { ...plan, storyline, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts) }, updatedAt: new Date() })
         .where(eq(courseSections.id, section.id));
+      await cleanVideos(section.id);
       return this.getSection(owner, sectionId);
     },
 
@@ -446,6 +550,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .update(courseSections)
         .set({ draftPlan: null, status: n > 0 ? 'ready' : 'draft', updatedAt: new Date() })
         .where(eq(courseSections.id, section.id));
+      await cleanVideos(section.id);
       return this.getSection(owner, section.id);
     },
 
@@ -554,6 +659,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           ...(input.audienceOverride !== undefined && { audienceOverride: input.audienceOverride }),
           ...(input.description !== undefined && { description: input.description }),
           ...(input.summary !== undefined && { summary: input.summary }),
+          ...(input.askLimit !== undefined && { askLimit: input.askLimit }),
           updatedAt: new Date(),
         })
         .where(eq(courseSections.id, section.id));
@@ -563,6 +669,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
 
     async deleteSection(owner: Owner, sectionId: string) {
       const { section } = await ownSection(owner, sectionId);
+      await videos?.removeFiles({ sectionId: section.id });
       await db.transaction(async (tx) => {
         await tx.delete(courseSections).where(eq(courseSections.id, section.id));
         await tx
@@ -646,28 +753,48 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           await indexRanges(job.ownerId, course.id, refs);
           grounding = await buildGrounding(job.ownerId, course.id, section, refs);
         }
+        const teacherStory = section.teacherStory.trim();
+        const teacherFlow = section.teacherFlow.trim();
+        const teacherDiagram = parseFlowText(teacherFlow);
         const base = {
           language: course.language,
           courseTitle: course.title,
           courseDescription: course.description,
           sectionTitle: section.title,
           audience: audiencePrompt(effectiveAudience(readAudience(course.audience), section.targetAudience, readOverride(section.audienceOverride))),
-          teacherRequest: section.description,
+          teacherRequest: neutralizeTags(section.description),
           groundingPrompt: grounding.prompt,
           courseOutline: await courseOutline(course.id, section.id),
+          teacherStory: teacherStory ? neutralizeTags(teacherStory) : undefined,
+          teacherFlow: teacherFlow ? neutralizeTags(teacherFlow) : undefined,
+          teacherDiagram: teacherDiagram
+            ? neutralizeTags(
+                JSON.stringify({
+                  id: teacherDiagram.id,
+                  kind: teacherDiagram.kind,
+                  title: teacherDiagram.title,
+                  nodes: teacherDiagram.nodes.map((n) => ({ id: n.id, label: n.label, description: n.description })),
+                  edges: teacherDiagram.edges,
+                }),
+              )
+            : undefined,
         };
         const caller = { userId: job.ownerId, feature: 'section_generation' };
+        // Regenerated parts take over the keys (and so the videos) of the parts at the same positions.
+        const inheritKeys = readDraft(section.draftPlan)?.parts.map((p) => p.key) ?? (await listParts(section.id)).map((p) => p.partKey);
         // Vocalised Arabic narration costs more tokens; too small a budget truncates the JSON.
         const planBudget = course.language === 'ar' ? 20_000 : 12_000;
 
-        // 1. Storyline first, so every part develops one scenario. Best effort: parts can still be written without it.
+        // 1. Storyline first, so every part develops one scenario. A teacher-reviewed story skips this extra call.
         await setPhase(job.id, 'planning');
-        const storyline = await ai
-          .generateObject(caller, { system: SECTION_STORYLINE_SYSTEM_PROMPT, messages: [{ role: 'user', content: sectionGenerationUserContent(base) }], temperature: 0.5, maxOutputTokens: 3000 }, storylineSchema, BACKGROUND)
-          .then(storylineText, (e: unknown) => {
-            if (!(e instanceof AppError)) throw e;
-            return '';
-          });
+        const storyline = teacherStory
+          ? teacherStory
+          : await ai
+              .generateObject(caller, { system: SECTION_STORYLINE_SYSTEM_PROMPT, messages: [{ role: 'user', content: sectionGenerationUserContent(base) }], temperature: 0.5, maxOutputTokens: 3000 }, storylineSchema, BACKGROUND)
+              .then(storylineText, (e: unknown) => {
+                if (!(e instanceof AppError)) throw e;
+                return '';
+              });
 
         // 2. The parts, written from the storyline.
         await setPhase(job.id, 'generating');
@@ -684,8 +811,16 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
             if (!(e instanceof AppError)) throw e;
             return null;
           });
-        if (review && !review.ok && review.issues.length) {
-          const issues = `<review_issues>\n${review.issues.map((x) => `part ${x.part} [${x.kind}]: ${x.problem} Fix: ${x.fix}`).join('\n')}\n</review_issues>`;
+        // Deterministic check beside the model review: every diagram node must be explained by some part.
+        const mapping = unmappedNodes(plan.diagrams, plan.parts).map((u) => ({
+          part: Math.max(1, plan.parts.findIndex((p) => p.diagramFocus?.diagramId === u.diagramId) + 1),
+          kind: 'visual_alignment' as const,
+          problem: `Diagram "${u.diagramId}" has nodes no part explains: ${u.nodes.join(', ')}.`,
+          fix: 'Explain each of these nodes in the part where the learner needs it (add them to that part\'s diagramFocus nodes and cues), or remove nodes the lesson does not need.',
+        }));
+        const found = [...(review && !review.ok ? review.issues : []), ...mapping];
+        if (found.length) {
+          const issues = `<review_issues>\n${found.map((x) => `part ${x.part} [${x.kind}]: ${x.problem} Fix: ${x.fix}`).join('\n')}\n</review_issues>`;
           plan = await ai
             .generateObject(
               caller,
@@ -701,7 +836,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         // Saved parts stay untouched until the teacher reviews and accepts the draft.
         await db
           .update(courseSections)
-          .set({ draftPlan: toDraft(plan, grounding, storyline), status: 'review', lastError: null, updatedAt: new Date() })
+          .set({ draftPlan: keyedDraft(toDraft(plan, grounding, storyline, teacherDiagram), inheritKeys), status: 'review', lastError: null, updatedAt: new Date() })
           .where(eq(courseSections.id, section.id));
         await db.update(jobs).set({ status: 'succeeded', errorCode: null, updatedAt: new Date() }).where(eq(jobs.id, job.id));
       } catch (e) {
@@ -923,6 +1058,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           .set({ position: sql`${teachingParts.position} - 1` })
           .where(and(eq(teachingParts.sectionId, part.sectionId), sql`${teachingParts.position} > ${part.position}`));
       });
+      await cleanVideos(part.sectionId);
     },
 
     async duplicatePart(owner: Owner, partId: string) {
@@ -933,7 +1069,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           .update(teachingParts)
           .set({ position: sql`${teachingParts.position} + 1` })
           .where(and(eq(teachingParts.sectionId, part.sectionId), sql`${teachingParts.position} > ${part.position}`));
-        const [p] = await tx.insert(teachingParts).values({ ...rest, position: part.position + 1, approved: false }).returning({ id: teachingParts.id });
+        const [p] = await tx.insert(teachingParts).values({ ...rest, partKey: randomUUID(), position: part.position + 1, approved: false }).returning({ id: teachingParts.id });
         return must(p).id;
       });
       return asPart(must((await listParts(part.sectionId)).find((p) => p.id === id)));
@@ -995,6 +1131,32 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     return rows.map((r) => ({ ...r.ref, fileName: r.fileName, kind: r.kind as DocKind, units: r.units ?? [], labels: r.labels }));
   }
   type Ref = Awaited<ReturnType<typeof refsWithDocs>>[number];
+
+  /** Compact grounding for the create-section assist (no extra embeddings when the files already fit). */
+  async function assistGrounding(courseId: string, documentIds: string[], sourceMode?: string) {
+    if (!documentIds.length) return SECTION_GENERATION_GROUNDING_NONE;
+    const docs = await db
+      .select({ id: courseDocuments.id, fileName: courseDocuments.fileName, status: courseDocuments.status, units: courseDocuments.units })
+      .from(courseDocuments)
+      .where(and(eq(courseDocuments.courseId, courseId), inArray(courseDocuments.id, documentIds)));
+    if (docs.length !== documentIds.length) throw notFound();
+    if (docs.some((d) => d.status !== 'ready' || !d.units)) throw new AppError(409, 'DOCUMENT_NOT_READY', 'A reference document is not ready');
+    const order = new Map(documentIds.map((id, i) => [id, i]));
+    docs.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    const excerpts: string[] = [];
+    let used = 0;
+    let i = 1;
+    for (const d of docs) {
+      for (const [u, text] of (d.units ?? []).entries()) {
+        if (used + text.length > 40_000) break;
+        used += text.length;
+        excerpts.push(`<excerpt id="R${i}" source="${escapeAttr(d.fileName)} · ${u + 1}">\n${neutralizeTags(text)}\n</excerpt>`);
+        i += 1;
+      }
+    }
+    const mode = sourceMode === 'references_only' ? 'references_only' : 'references_and_general';
+    return `<reference_documents>\n${excerpts.join('\n')}\n</reference_documents>\n<source_mode>${mode}</source_mode>`;
+  }
 
   /** Embeds only units inside the selected ranges that have no chunks for the current embedding model yet. */
   async function indexRanges(userId: string, courseId: string, refs: Ref[]) {
@@ -1078,6 +1240,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         plan.parts.map((p, i) => ({
           sectionId,
           position: i,
+          partKey: p.key ?? randomUUID(),
           type: p.type,
           title: p.title,
           content: p.content,
@@ -1130,7 +1293,7 @@ export function cleanUsesAnswers<P extends { type: string; usesAnswers: number[]
   return parts.map((p, i) => ({ ...p, usesAnswers: [...new Set(p.usesAnswers)].filter((n) => n >= 1 && n <= i && parts[n - 1]?.type === 'interactive_question') }));
 }
 
-function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): SectionDraft {
+function toDraft(plan: SectionPlan, grounding: Grounding, storyline = '', teacherDiagram: SectionDiagram | null = null): SectionDraft {
   const cite = (ids: string[]) => [...new Set(ids.map((id) => grounding.labels.get(id.trim())).filter((x): x is string => !!x))];
   // Only excerpts that were offered as visuals (reference marked "show"), once per part.
   const show = (vs: { excerpt: string; caption: string }[]) => {
@@ -1143,8 +1306,25 @@ function toDraft(plan: SectionPlan, grounding: Grounding, storyline = ''): Secti
       return [{ ...at, caption: v.caption.trim() }];
     });
   };
-  const mapped = plan.parts.map((p) => ({ ...p, citations: cite(p.citations), visuals: show(p.visuals), correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null, material: null, diagramFocus: anchorCues(p.diagramFocus, p.content) }));
-  const bound = bindDiagrams(plan.diagrams, mapped, { cite, requireChartCitations: true });
+  const mapped = plan.parts.map((p) => {
+    const visuals = show(p.visuals);
+    const diagramFocus = anchorCues(p.diagramFocus, p.content);
+    return {
+      ...p,
+      citations: cite(p.citations),
+      visuals,
+      correctOptionId: p.type === 'multiple_choice' ? p.correctOptionId : null,
+      diagramFocus,
+      material: diagramFocus && visuals.length ? ('diagram' as const) : null,
+    };
+  });
+  // A teacher-reviewed flowchart wins over a generated duplicate of the same kind.
+  const incoming = teacherDiagram
+    ? [teacherDiagram, ...plan.diagrams.filter((d) => d.id !== teacherDiagram.id && d.kind !== teacherDiagram.kind)]
+    : plan.diagrams;
+  const raw = bindDiagrams(incoming, mapped, { cite, requireChartCitations: true });
+  // Keep the teacher's nodes even if a part missed one; the review pass already asked to map them.
+  const bound = teacherDiagram ? raw : pruneUnmapped(raw.diagrams, raw.parts);
   const used = new Set(bound.parts.flatMap((p) => p.visuals.map((v) => v.documentId)));
   return { ...plan, diagrams: bound.diagrams, parts: cleanUsesAnswers(bound.parts), storyline, contextWarning: grounding.warning, unusedVisuals: grounding.shown.filter((r) => !used.has(r.documentId)).map((r) => r.fileName) };
 }
@@ -1193,8 +1373,8 @@ const escapeAttr = (s: string) => s.replace(/[<>"&]/g, '');
 /** Learner text cannot open or close the tutor prompt's blocks. */
 const neutralizeLesson = (s: string) => s.replace(/<\/?\s*(learner_answer|lesson_history|lesson_so_far|current_part|task|turn|storyline|objectives|audience_profile|reference_documents|excerpt|source_mode|course|diagram_focus)/gi, '‹$1').slice(0, 1000);
 type TutorPart = Pick<SectionDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus' | 'material'>;
-export type LearningPart = TutorPart & { visuals: PartVisual[] };
-const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|target_audience|course_outline|course|current_diagram|parts_using_diagram|part)/gi, '‹$1');
+export type LearningPart = TutorPart & { key: string; visuals: PartVisual[] };
+const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|teacher_story|teacher_flow|teacher_diagram|target_audience|course_outline|course|current_diagram|parts_using_diagram|part)/gi, '‹$1');
 
 /** Copy of a row without its identity/timestamps, for duplication. */
 function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Date }>(row: T): Omit<T, 'id' | 'createdAt' | 'updatedAt'> {
@@ -1206,7 +1386,31 @@ function withoutIdentity<T extends { id: string; createdAt: Date; updatedAt: Dat
 }
 
 /** Stored drafts may predate newer fields: parsing fills their defaults (the response encoder doesn't). */
-const readDraft = (v: unknown): SectionDraft | null => (v ? sectionDraftView.parse(v) : null);
+/** Drafts stored before part keys existed get positional keys until their next save (stable meanwhile). */
+type KeyedDraft = Omit<SectionDraft, 'parts'> & { parts: (SectionDraft['parts'][number] & { key: string })[] };
+const readDraft = (v: unknown): KeyedDraft | null => {
+  if (!v) return null;
+  const d = sectionDraftView.parse(v);
+  return { ...d, parts: withKeys(d.parts, [], (i) => `p${i}`) };
+};
+
+/**
+ * Gives every part a unique stable key: its own when valid and unused, else the inherited key at its position, else
+ * a new one (`fallback`, random by default).
+ */
+export function withKeys<P extends { key?: string }>(parts: P[], inherit: readonly (string | undefined)[], fallback: (i: number) => string = () => randomUUID()): (P & { key: string })[] {
+  const used = new Set<string>();
+  return parts.map((p, i) => {
+    const own = p.key && !used.has(p.key) ? p.key : undefined;
+    const inherited = inherit[i] && !used.has(inherit[i]) && !parts.some((q) => q.key === inherit[i]) ? inherit[i] : undefined;
+    let key = own ?? inherited ?? fallback(i);
+    while (used.has(key)) key = randomUUID();
+    used.add(key);
+    return { ...p, key };
+  });
+}
+
+const keyedDraft = (d: SectionDraft, inherit: readonly (string | undefined)[]): SectionDraft => ({ ...d, parts: withKeys(d.parts, inherit) });
 
 /** Learners get only the material the teacher picked when a part has both a diagram focus and a visual. */
 export function shownMaterial<P extends { material: 'diagram' | 'visual' | null; diagramFocus: DiagramFocus | null; visuals: PartVisual[] }>(p: P): P {
@@ -1226,6 +1430,7 @@ function partValues(input: z.output<typeof updatePartBody>) {
 
 const asPart = (p: typeof teachingParts.$inferSelect) => ({
   ...p,
+  key: p.partKey,
   type: p.type as (typeof import('./courses.schemas.js').PART_TYPES)[number],
   diagramFocus: diagramFocusSchema.nullable().safeParse(p.diagramFocus).data ?? null,
   material: p.material === 'diagram' || p.material === 'visual' ? p.material : null,

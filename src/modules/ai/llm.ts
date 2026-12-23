@@ -76,7 +76,7 @@ export interface SpeechSynth {
   readonly modelId: string;
   readonly voice: string;
   status(): ProviderStatus;
-  synthesize(text: string, signal: AbortSignal): Promise<{ wav: Buffer; usage: LlmUsage }>;
+  synthesize(text: string, signal: AbortSignal, language?: 'ar' | 'en'): Promise<{ wav: Buffer; usage: LlmUsage }>;
 }
 
 /** Maps an HTTP status from a provider to a typed error. Provider bodies are never surfaced (they can echo input). */

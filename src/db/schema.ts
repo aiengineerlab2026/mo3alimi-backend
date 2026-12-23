@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   numeric,
+  real,
   pgSchema,
   text,
   timestamp,
@@ -232,6 +233,11 @@ export const courseSections = app
       storyline: text('storyline').notNull().default(''),
       // Interactive diagrams shared by several teaching parts (structured JSON, never HTML).
       diagrams: jsonb('diagrams').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
+      // Optional teacher-authored flowchart (text with ->) and teaching story, used when generating parts.
+      teacherFlow: text('teacher_flow').notNull().default(''),
+      teacherStory: text('teacher_story').notNull().default(''),
+      // Extra AI questions a learner may ask in this section (not counting CHECK / scored answers).
+      askLimit: integer('ask_limit').notNull().default(20),
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -266,6 +272,9 @@ export const teachingParts = app
         .notNull()
         .references(() => courseSections.id, { onDelete: 'cascade' }),
       position: integer('position').notNull(),
+      // Stable identity across drafts, reordering and regeneration (row ids change when a draft is saved).
+      // Unique within the section; part videos attach to it.
+      partKey: text('part_key').notNull().default(sql`gen_random_uuid()::text`),
       type: text('type').notNull(),
       title: text('title').notNull().default(''),
       content: text('content').notNull().default(''),
@@ -533,11 +542,16 @@ export const learningSessions = app
       onlyPart: integer('only_part'),
       // Re-explanations of the current part; bounded so the tutor cannot loop forever.
       attempts: integer('attempts').notNull().default(0),
+      // Extra AI questions used in this section; askLimit is snapshotted from the section at start / advance.
+      asks: integer('asks').notNull().default(0),
+      askLimit: integer('ask_limit').notNull().default(20),
       // LearnerMemory: understood concepts, misconceptions, preferences, answers.
       memory: jsonb('memory').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       status: text('status').notNull().default('active'), // active | finished
       // Bumped on every turn: a request carrying an older version is stale and rejected.
       version: integer('version').notNull().default(0),
+      // The current part is finished and its video is being shown before the lesson moves on.
+      videoStage: boolean('video_stage').notNull().default(false),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
@@ -565,5 +579,83 @@ export const learningMessages = app
       createdAt: createdAt(),
     },
     (t) => [index('learning_messages_session_idx').on(t.sessionId, t.createdAt), uniqueIndex('learning_messages_turn_uq').on(t.sessionId, t.clientTurnId)],
+  )
+  .enableRLS();
+
+/**
+ * A teaching part's video. The file lives in private object storage (never in the database); this row holds its
+ * metadata. Attached to the part's stable key, so it survives draft edits, reordering and regeneration.
+ * Separate from reference documents (RAG) and student answer attachments.
+ */
+export const partVideos = app
+  .table(
+    'part_videos',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      partKey: text('part_key').notNull(),
+      storageKey: text('storage_key').notNull(),
+      // Resumable upload handle while uploading (driver-specific); null once ready.
+      uploadHandle: text('upload_handle'),
+      fileName: text('file_name').notNull(),
+      mimeType: text('mime_type').notNull(),
+      sizeBytes: integer('size_bytes').notNull(),
+      receivedBytes: integer('received_bytes').notNull().default(0),
+      status: text('status').notNull().default('uploading'), // uploading | ready
+      // Learners must watch it to the end (or hit a playback failure) before the lesson moves on.
+      required: boolean('required').notNull().default(false),
+      captionsVtt: text('captions_vtt'),
+      uploadedBy: uuid('uploaded_by').references(() => users.id, { onDelete: 'set null' }),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('part_videos_section_part_idx').on(t.sectionId, t.partKey, t.status), index('part_videos_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
+/** How far a learner got in a part video, per lesson session (previews never touch student progress). */
+export const learningVideoProgress = app
+  .table(
+    'learning_video_progress',
+    {
+      sessionId: uuid('session_id')
+        .notNull()
+        .references(() => learningSessions.id, { onDelete: 'cascade' }),
+      videoId: uuid('video_id')
+        .notNull()
+        .references(() => partVideos.id, { onDelete: 'cascade' }),
+      positionSeconds: real('position_seconds').notNull().default(0),
+      durationSeconds: real('duration_seconds').notNull().default(0),
+      completed: boolean('completed').notNull().default(false),
+      failed: boolean('failed').notNull().default(false),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [primaryKey({ columns: [t.sessionId, t.videoId] }), index('learning_video_progress_video_idx').on(t.videoId)],
+  )
+  .enableRLS();
+
+/** The caller's private notes on a section (clips of parts and material). Never shared across users. */
+export const lessonNotes = app
+  .table(
+    'lesson_notes',
+    {
+      id: id(),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      sectionId: uuid('section_id')
+        .notNull()
+        .references(() => courseSections.id, { onDelete: 'cascade' }),
+      text: text('text').notNull().default(''),
+      items: jsonb('items').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [uniqueIndex('lesson_notes_user_section_uq').on(t.userId, t.sectionId)],
   )
   .enableRLS();

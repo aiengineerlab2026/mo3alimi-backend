@@ -182,7 +182,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
      * Narration audio (WAV). Cached per course: the same text in the same course is synthesised once.
      * The text is spoken, never interpreted: the TTS model has no tools and its output is audio only.
      */
-    async speech(caller: AiCaller, courseId: string, text: string): Promise<Buffer> {
+    async speech(caller: AiCaller, courseId: string, text: string, language: 'ar' | 'en' = 'en'): Promise<Buffer> {
       if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
       const key = createHash('sha256').update(`${courseId}\0${speech.modelId}\0${speech.voice}\0${text}`).digest('hex');
       const [hit] = await db.select({ audio: ttsAudio.audio }).from(ttsAudio).where(and(eq(ttsAudio.key, key), eq(ttsAudio.courseId, courseId))).limit(1);
@@ -190,7 +190,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
       await assertQuota(caller.userId);
       const started = Date.now();
       try {
-        const { wav, usage } = await speech.synthesize(text, AbortSignal.timeout(env.AI_TIMEOUT_MS));
+        const { wav, usage } = await speech.synthesize(text, AbortSignal.timeout(env.AI_TIMEOUT_MS), language);
         await record(caller, speech, started, usage);
         await db.insert(ttsAudio).values({ key, courseId, modelId: speech.modelId, audio: wav }).onConflictDoNothing();
         return wav;
