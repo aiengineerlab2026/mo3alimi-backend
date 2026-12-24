@@ -26,6 +26,20 @@ export const tutoringRoutes: FastifyPluginAsyncZod<{ tutoring: TutoringService }
     { config: { ...teacher, rateLimit: { max: 60, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: videoProgressBody, response: { 200: sessionView } } },
     (req) => tutoring.videoProgress(requireUser(req), req.params.id, req.body),
   );
+  // Generates a picture the tutor suggested for one of its replies (image bytes, not JSON).
+  app.post(
+    '/learning-sessions/:id/messages/:messageId/illustration',
+    { config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } }, schema: { tags, params: z.object({ id: z.uuid(), messageId: z.uuid() }) } },
+    async (req, reply) => {
+      const img = await tutoring.illustration(requireUser(req), req.params.id, req.params.messageId);
+      return reply
+        .header('content-type', img.mimeType)
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('cache-control', 'private, no-store')
+        .send(img.bytes);
+    },
+  );
   app.delete('/learning-sessions/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
     await tutoring.remove(requireUser(req), req.params.id);
     return reply.code(204).send();

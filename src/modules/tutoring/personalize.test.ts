@@ -15,6 +15,24 @@ describe('personalize', () => {
   });
 });
 
+describe('generic nicknames', () => {
+  it('replaces يا شاطر (with or without tashkeel) and English epithets with the learner name, keeping cues aligned', () => {
+    expect(personalize('أحسنت يا شاطر! هيا نكمل.', [], 'منى').text).toBe('أحسنت يا منى! هيا نكمل.');
+    const text = 'أَحْسَنْتَ يَا شَاطِرُ، لاحظ هذا.';
+    const out = personalize(text, [{ at: text.indexOf('لاحظ'), nodes: ['a'], edges: [] }], 'منى');
+    expect(out.text).toBe('أَحْسَنْتَ يا منى، لاحظ هذا.');
+    const at = out.cues[0]?.at ?? -1;
+    expect(out.text.slice(at, at + 4)).toBe('لاحظ');
+    expect(personalize('Great job, champ! Next, buddy.', [], 'Omar').text).toBe('Great job, Omar! Next, Omar.');
+    expect(personalize('أحسنت يا بطل!', [], '').text).toBe('أحسنت!');
+  });
+
+  it('leaves real words alone', () => {
+    expect(personalize('يا شاطئ البحر', [], 'منى').text).toBe('يا شاطئ البحر');
+    expect(personalize('the champion pal-ette', [], 'Omar').text).toBe('the champion pal-ette');
+  });
+});
+
 describe('firstName', () => {
   it('takes the first word and strips Markdown and placeholder characters', () => {
     expect(firstName('  **Sara** Ahmed ')).toBe('Sara');

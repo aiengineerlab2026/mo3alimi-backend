@@ -1,5 +1,5 @@
 import { EMBEDDING_DIMS } from '../../../db/schema.js';
-import { fetchWithRetry, httpError, LlmError, sseJson, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type SpeechSynth } from '../llm.js';
+import { fetchWithRetry, httpError, LlmError, sseJson, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type ImageGen, type SpeechSynth, VoiceRejectedError } from '../llm.js';
 
 const BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -97,6 +97,13 @@ export function geminiEmbedder(apiKey: string, modelId: string): Embedder {
   };
 }
 
+/** Gemini TTS locale. `ar-XA` is Modern Standard Arabic; `ar-EG` is Egyptian dialect and misreads فصحى. */
+export function ttsLanguageCode(language: 'ar' | 'en' | undefined, accent?: string): string {
+  const fallback = language === 'ar' ? 'ar-XA' : 'en-US';
+  // The accent must be a locale of the same language (validated on save; re-checked here).
+  return accent && accent.slice(0, 2) === fallback.slice(0, 2) ? accent : fallback;
+}
+
 /** RIFF/WAVE header for 16-bit mono PCM. */
 export function wavFromPcm(pcm: Buffer, sampleRate: number): Buffer {
   const h = Buffer.alloc(44);
@@ -115,6 +122,30 @@ export function wavFromPcm(pcm: Buffer, sampleRate: number): Buffer {
   return Buffer.concat([h, pcm]);
 }
 
+/** Gemini image model: one image per prompt (no text reply). Safety-blocked prompts come back without an image. */
+export function geminiImage(apiKey: string, modelId: string): ImageGen {
+  return {
+    key: 'gemini-image',
+    modelId,
+    status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
+    async generate(prompt, signal) {
+      const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
+        method: 'POST',
+        headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['IMAGE'], candidateCount: 1 } }),
+        signal,
+      });
+      const body = (await res.json()) as {
+        candidates?: { content?: { parts?: { inlineData?: { data?: string } }[] } }[];
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      const data = body.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData?.data;
+      if (!data) throw new LlmError('AI_PROVIDER_ERROR'); // also: blocked by the provider's safety filters
+      return { bytes: Buffer.from(data, 'base64'), usage: { inputTokens: body.usageMetadata?.promptTokenCount ?? 0, outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0 } };
+    },
+  };
+}
+
 /**
  * Gemini native TTS. Send the plain text only: this model reads any style instruction aloud and rejects
  * systemInstruction. It returns a WAV file (some versions return raw 16-bit PCM, which is wrapped).
@@ -126,7 +157,8 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
     modelId,
     voice,
     status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
-    async synthesize(text, signal, language) {
+    async synthesize(text, signal, language, chosen, accent) {
+      if (chosen?.startsWith('voice_')) return synthesizeCloned(text, signal, chosen);
       const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
         method: 'POST',
         headers,
@@ -135,8 +167,8 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
           generationConfig: {
             responseModalities: ['AUDIO'],
             speechConfig: {
-              languageCode: language === 'ar' ? 'ar-EG' : 'en-US',
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+              languageCode: ttsLanguageCode(language, accent),
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: chosen ?? voice } },
             },
           },
         }),
@@ -153,5 +185,86 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
       const wav = bytes.subarray(0, 4).toString() === 'RIFF' ? bytes : wavFromPcm(bytes, rate);
       return { wav, usage: { inputTokens: body.usageMetadata?.promptTokenCount ?? 0, outputTokens: body.usageMetadata?.candidatesTokenCount ?? 0 } };
     },
+
+    async createVoice(source, consent, signal) {
+      // One attempt: a retried create could leave a duplicate voice behind in the project.
+      const res = await fetch(`${BASE}/voices`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          store: true,
+          voice: {
+            model: modelId,
+            type: 'replicated',
+            display_name: 'Mo3alimi teacher voice', // no personal data in the provider record
+            replicated: {
+              source_audio: { mime_type: 'audio/wav', data: source.toString('base64') },
+              consent_audio: { mime_type: 'audio/wav', data: consent.toString('base64') },
+            },
+          },
+        }),
+        signal,
+      }).catch(() => {
+        throw new LlmError(signal.aborted ? 'AI_TIMEOUT' : 'AI_PROVIDER_ERROR');
+      });
+      if (res.status === 400) {
+        await res.body?.cancel();
+        throw new VoiceRejectedError();
+      }
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw httpError(res.status);
+      }
+      const id = voiceIdOf(await res.json());
+      if (!id) throw new LlmError('AI_PROVIDER_ERROR');
+      return id;
+    },
+
+    async deleteVoice(voiceId, signal) {
+      const res = await fetch(`${BASE}/voices/${encodeURIComponent(voiceId)}`, { method: 'DELETE', headers, signal });
+      await res.body?.cancel();
+      // Already gone (expired after a year unused) counts as deleted.
+      if (!res.ok && res.status !== 404) throw httpError(res.status);
+    },
   };
+
+  /** Cloned voices are only documented on the Interactions API, not generateContent. */
+  async function synthesizeCloned(text: string, signal: AbortSignal, voiceId: string) {
+    const res = await fetchWithRetry(`${BASE}/interactions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: modelId,
+        input: [{ type: 'user_input', content: [{ type: 'text', text }] }],
+        response_format: { type: 'audio' },
+        generation_config: { speech_config: [{ voice: voiceId }] },
+      }),
+      signal,
+    });
+    const data = interactionAudio(await res.json());
+    if (!data) throw new LlmError('AI_PROVIDER_ERROR');
+    const bytes = Buffer.from(data, 'base64');
+    return { wav: bytes.subarray(0, 4).toString() === 'RIFF' ? bytes : wavFromPcm(bytes, 24000), usage: { inputTokens: 0, outputTokens: 0 } };
+  }
+}
+
+/** Provider voice ids look like `voice_…`; anything else is refused so it never reaches a URL path unchecked. */
+const VOICE_ID = /^voice_[A-Za-z0-9_-]{1,200}$/;
+
+/** The created voice's id. The REST wrapper isn't documented, so accept the shapes the SDKs read. */
+export function voiceIdOf(body: unknown): string | null {
+  const b = body as { id?: unknown; name?: unknown; voice?: { id?: unknown; name?: unknown }; replicated_voice?: { id?: unknown }; replicatedVoice?: { id?: unknown } } | null;
+  const candidates = [b?.id, b?.replicated_voice?.id, b?.replicatedVoice?.id, b?.voice?.id, b?.name, b?.voice?.name];
+  for (const c of candidates) {
+    const id = typeof c === 'string' ? c.replace(/^voices\//, '') : '';
+    if (VOICE_ID.test(id)) return id;
+  }
+  return null;
+}
+
+/** Last audio part of the model output: `steps[type=model_output].content[type=audio].data`. */
+export function interactionAudio(body: unknown): string | null {
+  const steps = (body as { steps?: { type?: string; content?: { type?: string; data?: unknown }[] }[] } | null)?.steps ?? [];
+  const parts = steps.filter((st) => st.type === 'model_output').flatMap((st) => st.content ?? []).filter((c) => c.type === 'audio' && typeof c.data === 'string');
+  return (parts.at(-1)?.data as string | undefined) ?? null;
 }

@@ -13,7 +13,7 @@ import {
 import type { Env } from './config/env.js';
 import { createDb, dbConfigFromEnv, type Db } from './db/client.js';
 import { createAiService } from './modules/ai/ai.service.js';
-import type { Embedder, LlmProvider, SpeechSynth } from './modules/ai/llm.js';
+import type { Embedder, ImageGen, LlmProvider, SpeechSynth } from './modules/ai/llm.js';
 import { adminRoutes } from './modules/admin/admin.routes.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
@@ -31,6 +31,7 @@ import { createCoursesService, EXTRACT_JOB, GENERATE_JOB } from './modules/cours
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
 import { promptsRoutes } from './modules/prompts/prompts.routes.js';
+import { voiceRoutes } from './modules/ai/voice.routes.js';
 import { createPromptsService } from './modules/prompts/prompts.service.js';
 import { enforceRouteAccess } from './shared/http/access.js';
 import { pgBossJobs, type JobQueue } from './shared/jobs.js';
@@ -41,6 +42,7 @@ export interface AppDeps {
   llmProviders?: LlmProvider[]; // tests inject fake providers
   embedder?: Embedder;
   speech?: SpeechSynth;
+  image?: ImageGen; // tests inject a fake image model
   jobs?: JobQueue; // tests inject an inline runner
   store?: ObjectStore; // tests inject memoryStore()
 }
@@ -85,7 +87,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     app.addHook('onClose', () => created.pool.end());
   }
   const auth = createAuthService(db, env, app.log);
-  const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech);
+  const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech, deps.image);
   let queue = deps.jobs;
   if (!queue) {
     const boss = pgBossJobs(env.DATABASE_URL, app.log);
@@ -140,6 +142,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(videosRoutes, { prefix: '/api/v1', videos, courses });
   await app.register(tutoringRoutes, { prefix: '/api/v1', tutoring });
   await app.register(assessmentsRoutes, { prefix: '/api/v1', assessments });
+  await app.register(voiceRoutes, { prefix: '/api/v1', ai });
   await app.register(promptsRoutes, { prefix: '/api/v1', prompts: createPromptsService(db) });
 
   return app;

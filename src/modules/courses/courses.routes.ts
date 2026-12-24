@@ -19,6 +19,8 @@ import {
   updatePartBody,
   updateSectionBody,
   lessonNotesBody,
+  partImageBody,
+  partImageView,
   lessonNotesView,
   putDraftBody,
   sectionDraftView,
@@ -155,6 +157,12 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     async (req, reply) => reply.type('audio/wav').header('cache-control', 'private, max-age=86400').send(await courses.speech(requireUser(req), req.params.id, req.body.text)),
   );
 
+  // Costs an AI image call when the part has no image/page yet: rate limited, quota-checked in the AI gateway.
+  app.post(
+    '/sections/:id/part-image',
+    { config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: partImageBody, response: { 200: partImageView } } },
+    (req) => courses.partImage(requireUser(req), req.params.id, req.body),
+  );
   app.post('/sections/:id/draft/accept', { config: teacher, schema: { tags, params: idParam, response: { 200: sectionDetail } } }, (req) =>
     courses.acceptDraft(requireUser(req), req.params.id),
   );

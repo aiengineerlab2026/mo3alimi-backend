@@ -76,7 +76,27 @@ export interface SpeechSynth {
   readonly modelId: string;
   readonly voice: string;
   status(): ProviderStatus;
-  synthesize(text: string, signal: AbortSignal, language?: 'ar' | 'en'): Promise<{ wav: Buffer; usage: LlmUsage }>;
+  /** `voice` = a cloned voice id (`voice_…`) or a prebuilt voice name; omitted = the configured voice. */
+  synthesize(text: string, signal: AbortSignal, language?: 'ar' | 'en', voice?: string, accent?: string): Promise<{ wav: Buffer; usage: LlmUsage }>;
+  /** Clones a voice from a reference clip and a recited consent statement (both WAV). Returns the provider voice id. */
+  createVoice(source: Buffer, consent: Buffer, signal: AbortSignal): Promise<string>;
+  deleteVoice(voiceId: string, signal: AbortSignal): Promise<void>;
+}
+
+/** Image model for lesson illustrations (GEMINI_IMAGE_MODEL). Returns one image's bytes as the provider labels them. */
+export interface ImageGen {
+  readonly key: string;
+  readonly modelId: string;
+  status(): ProviderStatus;
+  generate(prompt: string, signal: AbortSignal): Promise<{ bytes: Buffer; usage: LlmUsage }>;
+}
+
+/** The provider refused the recordings (e.g. consent not recited, different speakers, synthetic audio). */
+export class VoiceRejectedError extends Error {
+  constructor() {
+    super('Voice recordings were rejected');
+    this.name = 'VoiceRejectedError';
+  }
 }
 
 /** Maps an HTTP status from a provider to a typed error. Provider bodies are never surfaced (they can echo input). */

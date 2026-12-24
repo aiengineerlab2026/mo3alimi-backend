@@ -6,7 +6,7 @@ import { loadEnv } from '../src/config/env.js';
 import { createDb } from '../src/db/client.js';
 import { users } from '../src/db/schema.js';
 import { EMBEDDING_DIMS } from '../src/db/schema.js';
-import type { Embedder, LlmEvent, LlmProvider, LlmRequest, ModelKey, SpeechSynth } from '../src/modules/ai/llm.js';
+import { VoiceRejectedError, type Embedder, type LlmEvent, type LlmProvider, type ImageGen, type LlmRequest, type ModelKey, type SpeechSynth } from '../src/modules/ai/llm.js';
 import { SECTION_REVIEW_SYSTEM_PROMPT, SECTION_STORYLINE_SYSTEM_PROMPT } from '../src/modules/courses/section-generation-prompts.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { hashPassword } from '../src/modules/auth/password.js';
@@ -94,26 +94,59 @@ export function fakeEmbedder() {
 }
 
 /** Fake TTS: offline; returns a tiny WAV-shaped buffer per text. Records calls. */
-export function fakeSpeech(opts: { ready?: boolean } = {}) {
+export function fakeSpeech(opts: { ready?: boolean; reject?: boolean } = {}) {
   const calls: string[] = [];
-  const speech: SpeechSynth & { calls: string[] } = {
+  const voices: string[] = [];
+  const deleted: string[] = [];
+  const speech: SpeechSynth & { calls: string[]; voices: string[]; deleted: string[] } = {
     key: 'fake-tts',
     modelId: 'fake-tts-001',
     voice: 'Kore',
     calls,
     status: () => (opts.ready === false ? 'missing_model' : 'ready'),
-    synthesize: async (text) => {
-      calls.push(text);
+    voices,
+    deleted,
+    synthesize: async (text, _signal, _language, voice) => {
+      calls.push(voice ? `${voice}:${text}` : text);
       await Promise.resolve();
       return { wav: Buffer.concat([Buffer.from('RIFF'), Buffer.from(text)]), usage: { inputTokens: 10, outputTokens: 50 } };
+    },
+    createVoice: async () => {
+      await Promise.resolve();
+      if (opts.reject) throw new VoiceRejectedError();
+      const id = `voice_fake${voices.length + 1}`;
+      voices.push(id);
+      return id;
+    },
+    deleteVoice: async (id) => {
+      await Promise.resolve();
+      deleted.push(id);
     },
   };
   return speech;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore()): Promise<App> {
+/** Fake image model: a tiny PNG per prompt; records prompts. `ready: false` = not configured. */
+export function fakeImage(opts: { ready?: boolean } = {}) {
+  const prompts: string[] = [];
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da6300010000050001a5f645400000000049454e44ae426082', 'hex');
+  const image: ImageGen & { prompts: string[] } = {
+    key: 'fake-image',
+    modelId: 'fake-image-001',
+    prompts,
+    status: () => (opts.ready === false ? 'missing_model' : 'ready'),
+    generate: async (prompt) => {
+      prompts.push(prompt);
+      await Promise.resolve();
+      return { bytes: png, usage: { inputTokens: 10, outputTokens: 100 } };
+    },
+  };
+  return image;
+}
+
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image });
   await app.ready();
   return app;
 }

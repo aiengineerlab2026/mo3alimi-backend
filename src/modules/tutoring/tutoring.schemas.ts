@@ -64,6 +64,7 @@ export const tutorTurnOutput = z.preprocess(
     diagramId: z.string().max(40).nullable().default(null).describe('The <diagrams> id that best supports this reply, or null to keep the current material.'),
     comprehension: z.enum(COMPREHENSION),
     nextAction: z.enum(NEXT_ACTIONS),
+    illustration: z.string().trim().max(300).nullable().default(null).describe('A short description of one picture that would help this reply, or null.'),
     memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
   }),
 );
@@ -104,6 +105,8 @@ export const sessionView = z.object({
       question: z.string().nullable(),
       options: z.array(z.object({ id: z.string(), text: z.string() })).nullable(),
       visuals: z.array(visual),
+      /** Spoken script for this part (Arabic: fully vocalised). Student-safe; never an answer key. */
+      narration: z.string(),
       diagramFocus: highlight.nullable(),
       /** The part's teacher video (ready ones only), with this session's resume position. */
       video: z
@@ -129,6 +132,8 @@ export const sessionView = z.object({
       sectionId: z.uuid(),
       partIndex: z.number().int(),
       highlights: highlight.nullable(),
+      /** The tutor suggested a picture for this reply: the client may ask for it (generated on demand). */
+      illustration: z.boolean(),
       createdAt: z.date(),
     }),
   ),

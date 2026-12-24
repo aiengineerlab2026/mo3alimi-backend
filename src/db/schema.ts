@@ -190,6 +190,10 @@ export const courses = app
       title: text('title').notNull(),
       language: text('language').notNull(), // ar | en
       description: text('description').notNull().default(''),
+      // Narration voice: 'auto' (the owner's cloned voice when they have one), 'mine', or a prebuilt voice name.
+      narrationVoice: text('narration_voice').notNull().default('auto'),
+      // TTS locale for the course language ('' = the language's default, e.g. ar-XA Modern Standard Arabic).
+      narrationAccent: text('narration_accent').notNull().default(''),
       // Audience and teaching settings (AudienceSettings); sections inherit them. {} on courses created before them.
       audience: jsonb('audience').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       status: text('status').notNull().default('draft'), // draft | published
@@ -238,6 +242,7 @@ export const courseSections = app
       teacherStory: text('teacher_story').notNull().default(''),
       // Extra AI questions a learner may ask in this section (not counting CHECK / scored answers).
       askLimit: integer('ask_limit').notNull().default(20),
+      narrationVoice: text('narration_voice'), // null = the course's voice
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -499,6 +504,22 @@ export const promptHides = app
  * Narration audio cache. Key = sha256(course | model | voice | text): entries are never shared across courses.
  * ponytail: WAV in bytea (~1 MB per 20 s); move to private object storage when the table grows.
  */
+/**
+ * A teacher's cloned narration voice. Only the provider's voice id is kept: the recordings go straight to
+ * the provider and are never stored here. Deleting the row (or the user) must also delete the provider voice.
+ */
+export const voiceProfiles = app
+  .table('voice_profiles', {
+    userId: uuid('user_id')
+      .primaryKey()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    providerVoiceId: text('provider_voice_id').notNull(),
+    modelId: text('model_id').notNull(),
+    consentLocale: text('consent_locale').notNull(),
+    createdAt: createdAt(),
+  })
+  .enableRLS();
+
 export const ttsAudio = app
   .table(
     'tts_audio',

@@ -3,12 +3,13 @@ import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { aiUsage, llmSettings, ttsAudio } from '../../db/schema.js';
+import { aiUsage, llmSettings, ttsAudio, voiceProfiles } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { AppError } from '../../shared/http/errors.js';
-import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, type LlmRequest, type ModelKey, type SpeechSynth } from './llm.js';
-import { geminiEmbedder, geminiProvider, geminiSpeech } from './providers/gemini.js';
+import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, type ImageGen, type LlmRequest, type ModelKey, type SpeechSynth, VoiceRejectedError } from './llm.js';
+import { geminiEmbedder, geminiImage, geminiProvider, geminiSpeech, ttsLanguageCode } from './providers/gemini.js';
 import { openAiProvider } from './providers/openai.js';
+import { wavInfo } from './wav.js';
 import { clipUntrusted, formatZodIssues, parseJsonPayload } from './structured-output.js';
 
 const NOT_CONFIGURED_MESSAGES = {
@@ -45,12 +46,23 @@ export interface AiCaller {
   feature: string; // chat | course_builder | grading | tutor | ...
 }
 
+/** The sample sentence a teacher reads, and what their cloned voice says back in the course language. */
+export const VOICE_GREETING = { en: 'Hi, how are you?', ar: 'مرحبًا، كيف حالك؟' } as const;
+
+/** Clip bounds from the provider: a 10–30 s reference and a short recited consent statement, mono 16-bit PCM. */
+function checkClip(buf: Buffer, min: number, max: number) {
+  const w = wavInfo(buf);
+  if (!w || w.channels !== 1 || w.bitsPerSample !== 16 || w.sampleRate < 16000 || w.sampleRate > 48000) throw new AppError(400, 'VOICE_BAD_AUDIO', 'Recordings must be mono 16-bit WAV.');
+  if (w.seconds < min || w.seconds > max) throw new AppError(400, 'VOICE_BAD_LENGTH', 'A recording is too short or too long.');
+}
+
 export const VOICE_ENGINES = ['gemini', 'browser'] as const;
 export type VoiceEngine = (typeof VOICE_ENGINES)[number];
 
-export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth) {
+export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth, imageOverride?: ImageGen) {
   const embedder = embedderOverride ?? geminiEmbedder(env.GEMINI_API_KEY, env.GEMINI_EMBEDDING_MODEL);
   const speech = speechOverride ?? geminiSpeech(env.GEMINI_API_KEY, env.GEMINI_TTS_MODEL, env.GEMINI_TTS_VOICE);
+  const imager = imageOverride ?? geminiImage(env.GEMINI_API_KEY, env.GEMINI_IMAGE_MODEL);
   const all = providers ?? [geminiProvider(env.GEMINI_API_KEY, env.GEMINI_MODEL), openAiProvider(env.OPENAI_API_KEY, env.OPENAI_MODEL)];
   const byKey = new Map(all.map((p) => [p.key, p]));
   const pricing = parsePricing(env.AI_PRICING);
@@ -91,6 +103,12 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
     if ((row?.used ?? 0) >= env.AI_DAILY_TOKENS_PER_USER) {
       throw new AppError(429, 'AI_QUOTA_EXCEEDED', 'Daily AI usage limit reached. Try again tomorrow.');
     }
+  }
+
+  async function voiceIdFor(userId: string) {
+    const [row] = await db.select({ id: voiceProfiles.providerVoiceId, modelId: voiceProfiles.modelId }).from(voiceProfiles).where(eq(voiceProfiles.userId, userId)).limit(1);
+    // A voice belongs to the model that made it; after a model change, fall back to the prebuilt voice.
+    return row && row.modelId === speech.modelId ? row.id : undefined;
   }
 
   async function record(caller: AiCaller, p: { key: string; modelId: string }, started: number, usage: { inputTokens: number; outputTokens: number }, error?: string) {
@@ -157,6 +175,92 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
 
     speechReady: () => speech.status() === 'ready',
 
+    /** The caller's own cloned voice. Nothing about the recordings is kept, only that a voice exists. */
+    async voiceProfile(userId: string) {
+      const [row] = await db.select({ createdAt: voiceProfiles.createdAt }).from(voiceProfiles).where(eq(voiceProfiles.userId, userId)).limit(1);
+      return { available: speech.status() === 'ready', voice: row ? { createdAt: row.createdAt.toISOString() } : null };
+    },
+
+    /**
+     * Clones the caller's voice. The recordings are checked, sent to the provider and dropped: never stored or logged.
+     * The provider verifies the consent statement and that both clips are the same real speaker.
+     */
+    async createVoiceProfile(caller: AiCaller & { userId: string }, source: Buffer, consent: Buffer, consentLocale: string) {
+      if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
+      checkClip(source, 10, 30);
+      checkClip(consent, 2, 15);
+      await assertQuota(caller.userId);
+      const started = Date.now();
+      let voiceId: string;
+      try {
+        voiceId = await speech.createVoice(source, consent, AbortSignal.timeout(env.AI_TIMEOUT_MS));
+        await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 });
+      } catch (e) {
+        if (e instanceof VoiceRejectedError) {
+          await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, 'VOICE_REJECTED');
+          throw new AppError(422, 'VOICE_REJECTED', 'The recordings could not be used. Read the statement exactly, in a quiet room.');
+        }
+        const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
+        await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, code);
+        throw toAppError(e instanceof LlmError ? e : new LlmError(code));
+      }
+      const previous = await voiceIdFor(caller.userId);
+      await db
+        .insert(voiceProfiles)
+        .values({ userId: caller.userId, providerVoiceId: voiceId, modelId: speech.modelId, consentLocale })
+        .onConflictDoUpdate({ target: voiceProfiles.userId, set: { providerVoiceId: voiceId, modelId: speech.modelId, consentLocale, createdAt: new Date() } });
+      // ponytail: best effort; a voice the provider keeps is auto-deleted after a year unused.
+      if (previous) await speech.deleteVoice(previous, AbortSignal.timeout(env.AI_TIMEOUT_MS)).catch(() => undefined);
+      await audit(db, { actorId: caller.userId, action: 'voice.cloned', targetType: 'user', targetId: caller.userId, metadata: { consentLocale, replaced: !!previous } });
+      return this.voiceProfile(caller.userId);
+    },
+
+    /** Removes the voice at the provider first, then here, so a failure never leaves an orphan we can't find. */
+    async deleteVoiceProfile(userId: string) {
+      const voiceId = await voiceIdFor(userId);
+      if (!voiceId) return;
+      try {
+        await speech.deleteVoice(voiceId, AbortSignal.timeout(env.AI_TIMEOUT_MS));
+      } catch (e) {
+        throw toAppError(e instanceof LlmError ? e : new LlmError('AI_PROVIDER_ERROR'));
+      }
+      await db.delete(voiceProfiles).where(eq(voiceProfiles.userId, userId));
+      await audit(db, { actorId: userId, action: 'voice.deleted', targetType: 'user', targetId: userId });
+    },
+
+    /** The fixed greeting in the caller's cloned voice. Fixed text only: this can't be used to make the voice say anything. */
+    /** One lesson illustration from a fixed, server-built prompt; quota-checked and usage-logged like every AI call. */
+    async illustrate(caller: AiCaller, prompt: string): Promise<Buffer> {
+      if (imager.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'Image generation is not configured on the server.');
+      await assertQuota(caller.userId);
+      const started = Date.now();
+      try {
+        const { bytes, usage } = await imager.generate(prompt, AbortSignal.timeout(env.AI_TIMEOUT_MS * 2));
+        await record(caller, imager, started, usage);
+        return bytes;
+      } catch (e) {
+        const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
+        await record(caller, imager, started, { inputTokens: 0, outputTokens: 0 }, code);
+        throw toAppError(e instanceof LlmError ? e : new LlmError(code));
+      }
+    },
+
+    async voicePreview(caller: AiCaller & { userId: string }, language: 'ar' | 'en') {
+      const voiceId = await voiceIdFor(caller.userId);
+      if (!voiceId) throw new AppError(404, 'NOT_FOUND', 'No voice yet');
+      await assertQuota(caller.userId);
+      const started = Date.now();
+      try {
+        const { wav, usage } = await speech.synthesize(VOICE_GREETING[language], AbortSignal.timeout(env.AI_TIMEOUT_MS), language, voiceId);
+        await record(caller, speech, started, usage);
+        return wav;
+      } catch (e) {
+        const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
+        await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, code);
+        throw toAppError(e instanceof LlmError ? e : new LlmError(code));
+      }
+    },
+
     /** What lessons use: Gemini when chosen and configured, else the browser voice (narration never just stops). */
     async narrationVoice(): Promise<VoiceEngine> {
       return (await voiceEngine()) === 'gemini' && speech.status() === 'ready' ? 'gemini' : 'browser';
@@ -179,20 +283,30 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
     },
 
     /**
-     * Narration audio (WAV). Cached per course: the same text in the same course is synthesised once.
+     * Narration audio (WAV). Cached per course + locale: the same text in the same course is synthesised once.
+     * Locale is in the key so a dialect change (ar-EG → ar-XA) does not reuse misread clips.
      * The text is spoken, never interpreted: the TTS model has no tools and its output is audio only.
      */
-    async speech(caller: AiCaller, courseId: string, text: string, language: 'ar' | 'en' = 'en'): Promise<Buffer> {
+    async speech(caller: AiCaller, courseId: string, text: string, language: 'ar' | 'en' = 'en', voice?: { ownerId: string; choice: string; accent?: string }): Promise<Buffer> {
       if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
-      const key = createHash('sha256').update(`${courseId}\0${speech.modelId}\0${speech.voice}\0${text}`).digest('hex');
+      // 'auto'/'mine' = the course owner's cloned voice when they made one, else the server's voice; or a prebuilt name.
+      // The voice is part of the cache key, so clips never mix voices.
+      const chosen = !voice ? undefined : voice.choice === 'auto' || voice.choice === 'mine' ? await voiceIdFor(voice.ownerId) : voice.choice;
+      const key = createHash('sha256').update(`${courseId}\0${speech.modelId}\0${chosen ?? speech.voice}\0${ttsLanguageCode(language, voice?.accent)}\0${text}`).digest('hex');
       const [hit] = await db.select({ audio: ttsAudio.audio }).from(ttsAudio).where(and(eq(ttsAudio.key, key), eq(ttsAudio.courseId, courseId))).limit(1);
       if (hit) return hit.audio;
       await assertQuota(caller.userId);
       const started = Date.now();
       try {
-        const { wav, usage } = await speech.synthesize(text, AbortSignal.timeout(env.AI_TIMEOUT_MS), language);
+        const signal = AbortSignal.timeout(env.AI_TIMEOUT_MS);
+        const { wav, usage, fallback } = await speech.synthesize(text, signal, language, chosen, voice?.accent).then((r) => ({ ...r, fallback: false }), async (e: unknown) => {
+          // A failing cloned voice falls back to the server's Gemini voice (not cached under the clone's key).
+          if (!chosen?.startsWith('voice_') || signal.aborted) throw e;
+          await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR');
+          return { ...(await speech.synthesize(text, signal, language, undefined, voice?.accent)), fallback: true };
+        });
         await record(caller, speech, started, usage);
-        await db.insert(ttsAudio).values({ key, courseId, modelId: speech.modelId, audio: wav }).onConflictDoNothing();
+        if (!fallback) await db.insert(ttsAudio).values({ key, courseId, modelId: speech.modelId, audio: wav }).onConflictDoNothing();
         return wav;
       } catch (e) {
         const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';

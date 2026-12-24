@@ -79,7 +79,7 @@ describe('course audience settings', () => {
     expect(ok).toMatchObject({ targetAudience: '', audienceOverride: {} });
   });
 
-  it('reports only generated sections that inherit a changed field, and all of them when the language changes', async () => {
+  it('reports generated sections for regeneration only when the narration accent changes', async () => {
     const { app, t, course, section } = await setup();
     const inherits = await section({});
     const overrides = await section({ targetAudience: 'Experienced developers', audienceOverride: { difficulty: 'beginner' } });
@@ -88,10 +88,11 @@ describe('course audience settings', () => {
 
     const harder = await patch({ audience: { ...ENGINEERS, difficulty: 'intermediate' } });
     expect(harder.audience.difficulty).toBe('intermediate');
-    expect(harder.affectedSections.map((s) => s.id)).toEqual([inherits.id]);
-    expect((await patch({ audience: { ...ENGINEERS, difficulty: 'intermediate', vocabulary: 'simple' } })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id]);
+    expect(harder.affectedSections).toEqual([]);
     expect((await patch({ title: 'Signals and systems' })).affectedSections).toEqual([]);
-    expect((await patch({ language: 'ar' })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id]);
+    expect((await patch({ language: 'ar' })).affectedSections).toEqual([]);
+    expect((await patch({ narrationAccent: 'ar-EG' })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id]);
+    expect((await patch({ narrationAccent: 'ar-EG' })).affectedSections).toEqual([]); // unchanged
   });
 
   it('applies the section profile to AI assessments', async () => {

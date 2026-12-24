@@ -50,8 +50,16 @@ function stripPartGeometry(part: Record<string, unknown>) {
 
 // New courses must say who they are for; the levels may be left to the AI.
 const courseAudience = audienceSettings.extend({ targetAudience: text(500).min(3) });
+/** Gemini prebuilt voices offered to teachers (a fixed allowlist; the provider is never sent free text here). */
+export const PREBUILT_VOICES = ['Kore', 'Puck', 'Charon', 'Aoede', 'Leda', 'Fenrir', 'Orus', 'Zephyr'] as const;
+export const NARRATION_VOICES = ['auto', 'mine', ...PREBUILT_VOICES] as const;
+const narrationVoice = z.enum(NARRATION_VOICES);
+/** Accents per course language (Gemini TTS locales). '' = the language default. */
+export const ACCENTS = { ar: ['ar-XA', 'ar-EG'], en: ['en-US', 'en-GB', 'en-IN', 'en-AU'] } as const;
+const narrationAccent = z.enum(['', ...ACCENTS.ar, ...ACCENTS.en]);
+
 export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience });
-export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional() });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional() });
 export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
 /** general = no documents; the other two ground generation in the selected document ranges. */
@@ -112,6 +120,7 @@ export const updateSectionBody = z.object({
   description: text(6000).optional(),
   summary: text(2000).optional(),
   askLimit: askLimitField.optional(),
+  narrationVoice: narrationVoice.nullable().optional(), // null = use the course's voice
 });
 
 export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
@@ -187,6 +196,8 @@ export const courseView = z.object({
   language: lang,
   description: z.string(),
   audience: audienceSettings,
+  narrationVoice: z.string(),
+  narrationAccent: z.string(),
   status: z.string(),
   sectionCount: z.number().int(),
   createdAt: z.date(),
@@ -213,6 +224,7 @@ export const sectionView = z.object({
   contextWarning: z.string().nullable(),
   phase: z.string().nullable().optional(), // generation phase while status = generating
   askLimit: z.number().int(),
+  narrationVoice: z.string().nullable(),
   references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int(), showDuringExplanation: z.boolean() })),
   partCount: z.number().int(),
   updatedAt: z.date(),
@@ -393,6 +405,9 @@ export type SectionPlan = z.output<typeof sectionPlanSchema>;
 
 /** A part's stable key (see teaching_parts.part_key). Server-normalised: missing or duplicate keys get new ones. */
 export const partKey = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
+/** The part whose image/page to show (generated when it has none), in the draft under review or the saved parts. */
+export const partImageBody = z.object({ partKey, source: z.enum(['draft', 'saved']) });
+export const partImageView = z.object({ visual: visualView });
 
 /** A generated plan awaiting review (teacher-only). Citations are already resolved to source labels. */
 export const sectionDraftView = z.object({

@@ -45,6 +45,8 @@ const schema = z
     GEMINI_EMBEDDING_MODEL: z.string().default(''),
     // Narration voice. Empty = server TTS off; the app then offers the device voice instead.
     GEMINI_TTS_MODEL: z.string().default(''),
+    // Lesson illustrations for parts without an image or page. Empty = image generation off.
+    GEMINI_IMAGE_MODEL: z.string().default(''),
     GEMINI_TTS_VOICE: z.string().regex(/^[A-Za-z]{2,40}$/).default('Kore'),
     OPENAI_API_KEY: z.string().default(''),
     OPENAI_MODEL: z.string().default(''),

@@ -1,0 +1,1 @@
+ALTER TABLE "app"."courses" ADD COLUMN "narration_accent" text DEFAULT '' NOT NULL;
