@@ -1,7 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { requireUser } from '../../shared/http/access.js';
-import { loginBody, password, publicUser, registerBody, sessionResponse } from './auth.schemas.js';
+import { loginBody, password, profile, profileBody, publicUser, registerBody, sessionResponse } from './auth.schemas.js';
 import type { AuthService } from './auth.service.js';
 
 const anyRole = { roles: ['admin', 'teacher', 'student'] as const };
@@ -34,6 +34,18 @@ export const authRoutes: FastifyPluginAsyncZod<{ auth: AuthService }> = async (a
     '/auth/me',
     { config: { access: { ...anyRole, allowPendingPasswordChange: true } }, schema: { tags: ['auth'], response: { 200: publicUser } } },
     (req) => requireUser(req),
+  );
+
+  app.get(
+    '/auth/profile',
+    { config: { access: anyRole }, schema: { tags: ['auth'], response: { 200: profile } } },
+    async (req) => auth.profile(requireUser(req)),
+  );
+
+  app.patch(
+    '/auth/profile',
+    { config: { access: anyRole, ...strict }, schema: { tags: ['auth'], body: profileBody, response: { 200: profile } } },
+    async (req) => auth.updateProfile(requireUser(req), req.body),
   );
 
   app.post(

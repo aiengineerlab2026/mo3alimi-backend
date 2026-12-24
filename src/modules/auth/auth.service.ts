@@ -98,6 +98,36 @@ export function createAuthService(db: Db, env: Env, log: { warn: (o: object, m: 
       await db.delete(sessions).where(eq(sessions.id, sessionId));
     },
 
+    async profile(user: AuthUser) {
+      const [row] = await db.select({ username: users.username, displayName: users.displayName, email: users.email }).from(users).where(eq(users.id, user.id)).limit(1);
+      if (!row) throw new AppError(404, 'NOT_FOUND', 'Not found');
+      return row;
+    },
+
+    async updateProfile(user: AuthUser, input: { displayName: string; email: string; currentPassword?: string | undefined }) {
+      const [row] = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
+      if (!row) throw new AppError(404, 'NOT_FOUND', 'Not found');
+      const emailChanged = input.email !== row.email;
+      if (emailChanged && !(input.currentPassword && (await verifyPassword(row.passwordHash, input.currentPassword)))) {
+        throw new AppError(400, 'INVALID_PASSWORD', 'Current password is incorrect');
+      }
+      const [next] = await db
+        .update(users)
+        .set({ displayName: input.displayName, email: input.email })
+        .where(eq(users.id, user.id))
+        .returning({ username: users.username, displayName: users.displayName, email: users.email })
+        .catch((e: unknown) => {
+          // Unique email index; same generic message as registration.
+          if ((e as { code?: string; cause?: { code?: string } }).code === '23505' || (e as { cause?: { code?: string } }).cause?.code === '23505') {
+            throw new AppError(409, 'ACCOUNT_EXISTS', 'An account with these details already exists');
+          }
+          throw e;
+        });
+      if (!next) throw new AppError(404, 'NOT_FOUND', 'Not found');
+      await audit(db, { actorId: user.id, action: 'auth.profile_updated', targetType: 'user', targetId: user.id, metadata: { nameChanged: input.displayName !== row.displayName, emailChanged } });
+      return next;
+    },
+
     async changePassword(user: AuthUser, current: string, next: string) {
       const [row] = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
       if (!row || !(await verifyPassword(row.passwordHash, current))) {

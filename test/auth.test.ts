@@ -123,3 +123,47 @@ describe('auth', () => {
     await app.close();
   });
 });
+
+describe('profile', () => {
+  it('needs a session', async () => {
+    const app = await makeApp();
+    expect((await app.inject({ url: '/api/v1/auth/profile' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', payload: { displayName: 'x', email: 'x@example.test' } })).statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('returns only the caller\'s own name and email, and updates the name without a password', async () => {
+    await createUser('student', 'sara');
+    await createUser('student', 'omar');
+    const app = await makeApp();
+    const headers = await login(app, 'sara');
+    const me = await app.inject({ url: '/api/v1/auth/profile', headers });
+    expect(me.json()).toEqual({ username: 'sara', displayName: 'sara', email: 'sara@example.test' });
+    expect(me.body).not.toContain('passwordHash');
+    const res = await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', headers, payload: { displayName: 'Sara A', email: 'sara@example.test' } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().displayName).toBe('Sara A');
+    const [omar] = await db.select().from(users).where(eq(users.username, 'omar'));
+    expect(omar?.displayName).toBe('omar');
+    await app.close();
+  });
+
+  it('requires the current password to change the email and hides which account owns a taken one', async () => {
+    await createUser('teacher', 'nour');
+    await createUser('teacher', 'lina');
+    const app = await makeApp();
+    const headers = await login(app, 'nour');
+    const body = { displayName: 'nour', email: 'new@example.test' };
+    expect((await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', headers, payload: body })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', headers, payload: { ...body, currentPassword: 'wrong-password' } })).statusCode).toBe(400);
+    const taken = await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', headers, payload: { ...body, email: 'lina@example.test', currentPassword: 'correct-horse-battery' } });
+    expect(taken.statusCode).toBe(409);
+    expect(taken.body).not.toContain('lina');
+    const ok = await app.inject({ method: 'PATCH', url: '/api/v1/auth/profile', headers, payload: { ...body, currentPassword: 'correct-horse-battery' } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().email).toBe('new@example.test');
+    const logged = await db.select().from(auditLogs).where(eq(auditLogs.action, 'auth.profile_updated'));
+    expect(logged).toHaveLength(1);
+    await app.close();
+  });
+});

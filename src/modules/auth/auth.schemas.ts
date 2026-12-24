@@ -33,3 +33,11 @@ export const loginBody = z.object({
 });
 
 export const sessionResponse = z.object({ token: z.string(), expiresAt: z.iso.datetime(), user: publicUser });
+
+export const profile = z.object({ username: z.string(), displayName: z.string(), email: z.string().nullable() });
+export const profileBody = z.object({
+  displayName: z.string().trim().min(1).max(80),
+  email: z.email().trim().toLowerCase().max(254),
+  // Required only when the email changes: an email can reset the password, so changing it is re-authenticated.
+  currentPassword: z.string().min(1).max(128).optional(),
+});
