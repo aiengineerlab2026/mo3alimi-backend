@@ -428,8 +428,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         ].join('\n');
         return { text: text.slice(0, 4000) };
       }
-      const draft = await ai.generateObject(caller, { system: SECTION_STORY_ASSIST_SYSTEM_PROMPT, messages: [{ role: 'user', content: user }], temperature: 0.4, maxOutputTokens: 2500 }, storyAssistSchema);
-      return { text: draft.story.slice(0, 4000) };
+      const draft = await ai.generateObject(caller, { system: SECTION_STORY_ASSIST_SYSTEM_PROMPT, messages: [{ role: 'user', content: user }], temperature: 0.4, maxOutputTokens: 1000 }, storyAssistSchema);
+      // The suggested idea is at most 5 sentences, whatever the model returned.
+      return { text: firstSentences(draft.story, 5).slice(0, 4000) };
     },
 
     async deleteCourse(owner: Owner, courseId: string) {
@@ -1490,3 +1491,13 @@ const asPart = (p: typeof teachingParts.$inferSelect) => ({
 const asJob = (j: typeof jobs.$inferSelect) => ({ ...j, status: j.status as 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' });
 
 export type CoursesService = ReturnType<typeof createCoursesService>;
+
+/** The first `n` sentences of a text (ends at . ! ? ؟ or a line break), whitespace collapsed. */
+export function firstSentences(text: string, n: number): string {
+  const parts = text.match(/[^.!?؟\n]+(?:[.!?؟]+|\n+|$)/g) ?? [];
+  return parts
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .slice(0, n)
+    .join(' ');
+}
