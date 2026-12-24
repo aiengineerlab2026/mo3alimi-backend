@@ -18,7 +18,7 @@ describe('gemini cloned voices', () => {
   });
 
   it('parses WAV headers and rejects non-PCM or truncated files', () => {
-    expect(wavInfo(wavFromPcm(Buffer.alloc(48000), 24000))).toEqual({ channels: 1, sampleRate: 24000, bitsPerSample: 16, seconds: 1 });
+    expect(wavInfo(wavFromPcm(Buffer.alloc(48000), 24000))).toMatchObject({ channels: 1, sampleRate: 24000, bitsPerSample: 16, seconds: 1 });
     const float = wavFromPcm(Buffer.alloc(48000), 24000);
     float.writeUInt16LE(3, 20);
     expect(wavInfo(float)).toBeNull();

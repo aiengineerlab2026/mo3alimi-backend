@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { auditLogs, voiceProfiles } from '../src/db/schema.js';
 import { wavFromPcm } from '../src/modules/ai/providers/gemini.js';
+import { wavInfo } from '../src/modules/ai/wav.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { createUser, db, fakeEmbedder, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
 
@@ -41,6 +42,14 @@ describe('teacher voice cloning', () => {
     expect((await put({ ...clips, source: wav(45) })).json().error.code).toBe('VOICE_BAD_LENGTH');
     expect((await put({ ...clips, consentLocale: 'fr-FR' })).statusCode).toBe(400);
     expect(speech.voices).toHaveLength(0);
+  });
+
+  it('accepts a consent-only recording shorter than 10 s as the voice sample', async () => {
+    const { speech, put } = await setup();
+    const res = await put({ ...clips, source: clips.consent });
+    expect(res.statusCode).toBe(200);
+    expect(speech.voices).toHaveLength(1);
+    expect(wavInfo(speech.sources[0] ?? Buffer.alloc(0))?.seconds).toBeGreaterThanOrEqual(10);
   });
 
   it('clones, keeps only the provider id (no audio), and narrates the owner’s courses in that voice', async () => {

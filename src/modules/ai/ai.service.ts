@@ -10,6 +10,7 @@ import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, t
 import { geminiEmbedder, geminiImage, geminiProvider, geminiSpeech, ttsLanguageCode } from './providers/gemini.js';
 import { openAiProvider } from './providers/openai.js';
 import { wavInfo } from './wav.js';
+import { wavFromPcm } from './providers/gemini.js';
 import { clipUntrusted, formatZodIssues, parseJsonPayload } from './structured-output.js';
 
 const NOT_CONFIGURED_MESSAGES = {
@@ -50,6 +51,17 @@ export interface AiCaller {
 export const VOICE_GREETING = { en: 'Hi, how are you?', ar: 'مرحبًا، كيف حالك؟' } as const;
 
 /** Clip bounds from the provider: a 10–30 s reference and a short recited consent statement, mono 16-bit PCM. */
+/**
+ * The teacher records only Google's consent statement (about 5–8 s); the provider wants a voice sample of at least
+ * 10 s, so a shorter recording is repeated until it is long enough. Same speaker, same voice: only the length changes.
+ */
+function voiceSample(buf: Buffer, min = 10) {
+  const w = wavInfo(buf);
+  if (!w || w.seconds >= min) return buf;
+  const times = Math.ceil(min / w.seconds);
+  return wavFromPcm(Buffer.concat(Array.from({ length: times }, () => w.data)), w.sampleRate);
+}
+
 function checkClip(buf: Buffer, min: number, max: number) {
   const w = wavInfo(buf);
   if (!w || w.channels !== 1 || w.bitsPerSample !== 16 || w.sampleRate < 16000 || w.sampleRate > 48000) throw new AppError(400, 'VOICE_BAD_AUDIO', 'Recordings must be mono 16-bit WAV.');
@@ -187,8 +199,9 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
      */
     async createVoiceProfile(caller: AiCaller & { userId: string }, source: Buffer, consent: Buffer, consentLocale: string) {
       if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
-      checkClip(source, 10, 30);
+      checkClip(source, 4, 30);
       checkClip(consent, 2, 15);
+      source = voiceSample(source);
       await assertQuota(caller.userId);
       const started = Date.now();
       let voiceId: string;

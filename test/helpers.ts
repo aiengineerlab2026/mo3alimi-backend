@@ -98,7 +98,8 @@ export function fakeSpeech(opts: { ready?: boolean; reject?: boolean } = {}) {
   const calls: string[] = [];
   const voices: string[] = [];
   const deleted: string[] = [];
-  const speech: SpeechSynth & { calls: string[]; voices: string[]; deleted: string[] } = {
+  const sources: Buffer[] = [];
+  const speech: SpeechSynth & { calls: string[]; voices: string[]; deleted: string[]; sources: Buffer[] } = {
     key: 'fake-tts',
     modelId: 'fake-tts-001',
     voice: 'Kore',
@@ -106,12 +107,14 @@ export function fakeSpeech(opts: { ready?: boolean; reject?: boolean } = {}) {
     status: () => (opts.ready === false ? 'missing_model' : 'ready'),
     voices,
     deleted,
+    sources,
     synthesize: async (text, _signal, _language, voice) => {
       calls.push(voice ? `${voice}:${text}` : text);
       await Promise.resolve();
       return { wav: Buffer.concat([Buffer.from('RIFF'), Buffer.from(text)]), usage: { inputTokens: 10, outputTokens: 50 } };
     },
-    createVoice: async () => {
+    createVoice: async (source) => {
+      sources.push(source);
       await Promise.resolve();
       if (opts.reject) throw new VoiceRejectedError();
       const id = `voice_fake${voices.length + 1}`;
