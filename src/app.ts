@@ -27,7 +27,7 @@ import { createVideosService } from './modules/courses/videos.service.js';
 import { localStore, supabaseStore, type ObjectStore } from './shared/storage.js';
 import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
 import { createTutoringService } from './modules/tutoring/tutoring.service.js';
-import { createCoursesService, EXTRACT_JOB, GENERATE_JOB } from './modules/courses/courses.service.js';
+import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, LOGO_JOB } from './modules/courses/courses.service.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
 import { promptsRoutes } from './modules/prompts/prompts.routes.js';
@@ -106,6 +106,8 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   }, videos);
   await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
+  await queue.register(LOGO_JOB, ({ id }) => courses.runImage('logo', id));
+  await queue.register(BANNER_JOB, ({ id }) => courses.runImage('banner', id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
   const tutoring = createTutoringService(db, ai, courses, videos);

@@ -88,7 +88,7 @@ export interface ImageGen {
   readonly key: string;
   readonly modelId: string;
   status(): ProviderStatus;
-  generate(prompt: string, signal: AbortSignal): Promise<{ bytes: Buffer; usage: LlmUsage }>;
+  generate(prompt: string, signal: AbortSignal, aspectRatio?: '1:1' | '16:9'): Promise<{ bytes: Buffer; usage: LlmUsage }>;
 }
 
 /** The provider refused the recordings (e.g. consent not recited, different speakers, synthetic audio). */

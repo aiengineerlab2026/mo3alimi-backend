@@ -17,6 +17,7 @@ export type ImageKind = keyof typeof IMAGE_MIME;
 export const isImage = (k: string): k is ImageKind => k in IMAGE_MIME;
 /** Images are read by a multimodal model, which takes at most ~20 MB per request. */
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_COURSE_IMAGE_BYTES = 4 * 1024 * 1024;
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 export const MAX_DOCUMENTS_PER_COURSE = 30;

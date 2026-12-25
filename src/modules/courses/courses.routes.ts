@@ -1,7 +1,9 @@
+import type { FastifyReply } from 'fastify';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { requireUser } from '../../shared/http/access.js';
 import {
+  courseImageView,
   courseView,
   createCourseBody,
   recommendAudienceBody,
@@ -29,9 +31,9 @@ import {
   tutorFeedback,
 } from './courses.schemas.js';
 import { putDiagramBody, sectionDiagramSchema } from './diagrams.js';
-import type { CoursesService } from './courses.service.js';
+import { COURSE_IMAGE_SLOTS, type CoursesService } from './courses.service.js';
 import { audienceRecommendation, audienceSettings } from './audience.js';
-import { DOC_KINDS, MAX_UPLOAD_BYTES } from './references.js';
+import { DOC_KINDS, MAX_COURSE_IMAGE_BYTES, MAX_UPLOAD_BYTES } from './references.js';
 
 // Course authoring is teacher-only; ownership is enforced per resource in the service (not owned ⇒ 404).
 const teacher = { access: { roles: ['teacher'] as const } };
@@ -82,10 +84,36 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
   app.patch('/courses/:id', { config: teacher, schema: { tags, params: idParam, body: updateCourseBody, response: { 200: courseUpdateView } } }, (req) =>
     courses.updateCourse(requireUser(req), req.params.id, req.body),
   );
-  app.delete('/courses/:id', { config: teacher, schema: { tags, params: idParam } }, async (req, reply) => {
+  // The creator, or an admin (any course).
+  app.delete('/courses/:id', { config: { access: { roles: ['teacher', 'admin'] as const } }, schema: { tags, params: idParam } }, async (req, reply) => {
     await courses.deleteCourse(requireUser(req), req.params.id);
     return reply.code(204).send();
   });
+
+  /* course images (logo, banner) */
+  const imageReply = (reply: FastifyReply, img: { mimeType: string; bytes: Buffer }) =>
+    reply
+      .header('content-type', img.mimeType)
+      .header('x-content-type-options', 'nosniff')
+      .header('content-security-policy', "default-src 'none'; sandbox")
+      .header('cache-control', 'private, no-store')
+      .send(img.bytes);
+  const imageParams = z.object({ id: z.uuid(), slot: z.enum(COURSE_IMAGE_SLOTS) });
+  app.get('/courses/:id/images/:slot', { config: teacher, schema: { tags, params: imageParams } }, async (req, reply) => imageReply(reply, await courses.getImage(requireUser(req), req.params.id, req.params.slot)));
+  app.put(
+    '/courses/:id/images/:slot',
+    {
+      config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } },
+      bodyLimit: MAX_COURSE_IMAGE_BYTES,
+      schema: { tags, params: imageParams, headers: z.object({ 'content-type': z.literal('application/octet-stream') }), body: z.instanceof(Buffer), response: { 200: courseImageView } },
+    },
+    (req) => courses.putImage(requireUser(req), req.params.id, req.params.slot, req.body),
+  );
+  app.post(
+    '/courses/:id/images/:slot/generate',
+    { config: { ...teacher, rateLimit: { max: 5, timeWindow: '1 minute' } }, schema: { tags, params: imageParams, response: { 200: courseImageView } } },
+    (req) => courses.generateImage(requireUser(req), req.params.id, req.params.slot),
+  );
 
   /* sections */
   app.post(

@@ -113,6 +113,17 @@ describe('learning sessions (preview)', () => {
     expect(fresh.id).not.toBe(v.id);
   });
 
+  it('gives the answer when asked and moves to the next part', async () => {
+    const { sections, start, send, reply } = await setup();
+    let v = (await start({ sectionId: sections[0], source: 'draft' })).json<View>();
+    v = (await send(v, { action: 'skip', text: 'Skip' })).json<View>();
+    expect(v.part?.index).toBe(1);
+    reply(turn({ reply: 'The answer: your body keeps moving forward (inertia).', comprehension: 'unknown', nextAction: 'reveal' }));
+    v = (await send(v, { action: 'message', text: 'can you give me the answer' })).json<View>();
+    expect(v.part?.index).toBe(2);
+    expect(v.messages.map((m) => m.text)).toContain('The answer: your body keeps moving forward (inertia).');
+  });
+
   it('answers free text with full course context, keeps the part until understood, then moves on', async () => {
     const { sections, start, send, tutorCalls, reply } = await setup();
     let v = (await start({ sectionId: sections[0], source: 'draft' })).json<View>();
@@ -128,6 +139,7 @@ describe('learning sessions (preview)', () => {
     expect(wrong.body).not.toContain('SECRET');
     const prompt = tutorCalls().at(-1)?.messages[0]?.content ?? '';
     expect(prompt).toContain('<course_outline>');
+    expect(prompt).toContain('<reply_language>English</reply_language>');
     expect(prompt).toContain('A recap  (upcoming)');
     expect(prompt).toContain('SECRET-KEY'); // judging material stays server-side
     expect(prompt).not.toContain('</learner_message><learner_action>skip');

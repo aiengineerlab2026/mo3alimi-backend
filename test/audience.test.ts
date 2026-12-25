@@ -79,10 +79,11 @@ describe('course audience settings', () => {
     expect(ok).toMatchObject({ targetAudience: '', audienceOverride: {} });
   });
 
-  it('reports generated sections for regeneration only when the narration accent changes', async () => {
+  it('reports generated sections for regeneration when the narration accent or teaching style changes', async () => {
     const { app, t, course, section } = await setup();
     const inherits = await section({});
     const overrides = await section({ targetAudience: 'Experienced developers', audienceOverride: { difficulty: 'beginner' } });
+    const ownStyle = await section({ audienceOverride: { style: 'socratic' } });
     await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Never generated' } });
     const patch = (payload: object) => app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload }).then((r) => r.json<{ audience: { difficulty: string }; affectedSections: { id: string }[] }>());
 
@@ -91,8 +92,11 @@ describe('course audience settings', () => {
     expect(harder.affectedSections).toEqual([]);
     expect((await patch({ title: 'Signals and systems' })).affectedSections).toEqual([]);
     expect((await patch({ language: 'ar' })).affectedSections).toEqual([]);
-    expect((await patch({ narrationAccent: 'ar-EG' })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id]);
+    expect((await patch({ narrationAccent: 'ar-EG' })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id, ownStyle.id]);
     expect((await patch({ narrationAccent: 'ar-EG' })).affectedSections).toEqual([]); // unchanged
+    // A style change skips the section that sets its own style.
+    expect((await patch({ audience: { ...ENGINEERS, difficulty: 'intermediate', style: 'friendly' } })).affectedSections.map((s) => s.id)).toEqual([inherits.id, overrides.id]);
+    expect((await patch({ audience: { ...ENGINEERS, difficulty: 'intermediate', style: 'friendly' } })).affectedSections).toEqual([]); // unchanged
   });
 
   it('applies the section profile to AI assessments', async () => {

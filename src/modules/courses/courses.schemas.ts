@@ -58,7 +58,7 @@ const narrationVoice = z.enum(NARRATION_VOICES);
 export const ACCENTS = { ar: ['ar-XA', 'ar-EG'], en: ['en-US', 'en-GB', 'en-IN', 'en-AU'] } as const;
 const narrationAccent = z.enum(['', ...ACCENTS.ar, ...ACCENTS.en]);
 
-export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience });
+export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
 export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional() });
 export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
@@ -200,9 +200,14 @@ export const courseView = z.object({
   narrationAccent: z.string(),
   status: z.string(),
   sectionCount: z.number().int(),
+  /** When the logo last changed (cache key), or null when the course has none yet. */
+  logoAt: z.string().nullable(),
+  bannerAt: z.string().nullable(),
   createdAt: z.date(),
   updatedAt: z.date(),
 });
+
+export const courseImageView = z.object({ at: z.string() });
 
 export const sectionView = z.object({
   id: z.uuid(),

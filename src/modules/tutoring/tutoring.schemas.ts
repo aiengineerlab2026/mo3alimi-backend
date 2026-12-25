@@ -4,7 +4,7 @@ import { sectionDiagramSchema } from '../courses/diagrams.js';
 /** video_continue / video_skip leave a part's video stage (a required video must be watched, or have failed to play). */
 export const LEARNER_ACTIONS = ['message', 'understood', 'again', 'skip', 'video_continue', 'video_skip'] as const;
 export const COMPREHENSION = ['unknown', 'understood', 'partial', 'confused', 'incorrect'] as const;
-export const NEXT_ACTIONS = ['explain', 'clarify', 'ask', 'evaluate', 'prerequisite', 'repeat', 'continue'] as const;
+export const NEXT_ACTIONS = ['explain', 'clarify', 'ask', 'evaluate', 'prerequisite', 'repeat', 'continue', 'reveal'] as const;
 /** Re-explanations of one part before the tutor wraps up and offers to move on (the learner can always skip). */
 export const MAX_ATTEMPTS = 3;
 

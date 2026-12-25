@@ -8,6 +8,7 @@ import type { AiService } from '../ai/ai.service.js';
 import type { CoursesService, LearningPart } from '../courses/courses.service.js';
 import type { VideosService } from '../courses/videos.service.js';
 import { ASK_CAP, countsAsAsk } from './tutoring.ask.js';
+import { plainMath } from '../courses/plain-math.js';
 import { languageVariety } from '../courses/section-generation-prompts.js';
 import { IMAGE_MIME, imageKind, MAX_IMAGE_BYTES } from '../courses/references.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
@@ -210,6 +211,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .join('\n')}\n</conversation>`,
       `<learner_action>${action}</learner_action>`,
       `<learner_message>${neutralize(text)}</learner_message>`,
+      `<reply_language>${ctx.course.language === 'ar' ? 'Arabic' : 'English'}</reply_language>`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -360,7 +362,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       // The picture description rides along with the message (never shown); the client asks for the image itself.
       await addMessage(s, { role: 'tutor', text: reply.text, highlights: reply.highlights, illustration: out.illustration });
 
-      const moveOn = out.comprehension === 'understood' && out.nextAction === 'continue';
+      const moveOn = (out.comprehension === 'understood' && out.nextAction === 'continue') || out.nextAction === 'reveal';
       const reexplained = ['explain', 'clarify', 'repeat', 'prerequisite'].includes(out.nextAction) || input.action === 'again';
       const [saved] = await db
         .update(learningSessions)
@@ -410,7 +412,7 @@ export function tutorReply(out: z.output<typeof tutorTurnOutput>, diagrams: read
   let text = '';
   const cues: Cue[] = [];
   for (const seg of out.segments) {
-    const t = seg.text.trim();
+    const t = plainMath(seg.text).trim();
     if (!t) continue;
     if (text) text += '\n\n';
     cues.push({ at: text.length, nodes: [...new Set(seg.nodes.filter((n) => nodeSet.has(n)))], edges: [...new Set(seg.edges.filter((e) => edgeSet.has(e)))] });

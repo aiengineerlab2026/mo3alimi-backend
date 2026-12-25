@@ -387,6 +387,24 @@ export const courseDocuments = app
   )
   .enableRLS();
 
+/** A course's logo and banner images: uploaded by the teacher or drawn by AI. Kept apart so course lists never load the bytes. */
+export const courseImages = app
+  .table(
+    'course_images',
+    {
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      slot: text('slot').notNull(), // logo | banner
+      kind: text('kind').notNull(), // png | jpeg | webp
+      source: text('source').notNull(), // upload | ai
+      content: bytea('content').notNull(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [primaryKey({ columns: [t.courseId, t.slot] })],
+  )
+  .enableRLS();
+
 /** Embedded chunks. Rows exist only for units inside some section's selected range. */
 export const documentChunks = app
   .table(

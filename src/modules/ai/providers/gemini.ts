@@ -128,11 +128,11 @@ export function geminiImage(apiKey: string, modelId: string): ImageGen {
     key: 'gemini-image',
     modelId,
     status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
-    async generate(prompt, signal) {
+    async generate(prompt, signal, aspectRatio) {
       const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
         method: 'POST',
         headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['IMAGE'], candidateCount: 1 } }),
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseModalities: ['IMAGE'], candidateCount: 1, ...(aspectRatio ? { imageConfig: { aspectRatio } } : {}) } }),
         signal,
       });
       const body = (await res.json()) as {

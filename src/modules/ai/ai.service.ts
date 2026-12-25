@@ -243,12 +243,12 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
 
     /** The fixed greeting in the caller's cloned voice. Fixed text only: this can't be used to make the voice say anything. */
     /** One lesson illustration from a fixed, server-built prompt; quota-checked and usage-logged like every AI call. */
-    async illustrate(caller: AiCaller, prompt: string): Promise<Buffer> {
+    async illustrate(caller: AiCaller, prompt: string, aspectRatio?: '1:1' | '16:9'): Promise<Buffer> {
       if (imager.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'Image generation is not configured on the server.');
       await assertQuota(caller.userId);
       const started = Date.now();
       try {
-        const { bytes, usage } = await imager.generate(prompt, AbortSignal.timeout(env.AI_TIMEOUT_MS * 2));
+        const { bytes, usage } = await imager.generate(prompt, AbortSignal.timeout(env.AI_TIMEOUT_MS * 2), aspectRatio);
         await record(caller, imager, started, usage);
         return bytes;
       } catch (e) {
