@@ -1,7 +1,8 @@
 import { canTeach } from '../courses/course-access.js';
 import { and, asc, count, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { classCourses, classes, classStudents, courseMembers, courses, courseLessons, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, teachingParts, users } from '../../db/schema.js';
+import { examAttempts, exams, classCourses, classes, classStudents, courseMembers, courses, courseLessons, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, teachingParts, users } from '../../db/schema.js';
+import { evaluationText, loadEvaluations } from './lesson-evaluations.js';
 import { neutralizeCatalog } from './teacher-catalog.js';
 import { courseProgress, type ProgressFact } from './progress-blocks.js';
 
@@ -90,6 +91,7 @@ export async function loadStudentRecords(db: Db, ownerId: string): Promise<{ tex
         .limit(MAX_RESULTS)
     : [];
 
+  const evals = await loadEvaluations(db, sessions.map((s) => s.id));
   const lines: string[] = [];
   if (classRows.length) {
     const assigned = await db
@@ -133,8 +135,10 @@ export async function loadStudentRecords(db: Db, ownerId: string): Promise<{ tex
         );
         const hard = mine.filter((r) => r.comprehension === 'confused' || r.comprehension === 'incorrect' || r.attempts >= 2).slice(0, 5);
         if (hard.length) lines.push(`  struggled with: ${hard.map((r) => `${where(r)} "${clip(r.partTitle, 60)}" (${r.comprehension ?? 'unjudged'}, ${r.attempts} re-explanations)`).join('; ')}`);
-        for (const r of mine.filter((x) => x.answer).slice(0, 5)) lines.push(`  answered ${where(r)} "${clip(r.partTitle, 60)}": «${clip(r.answer ?? '', 160)}» → ${r.comprehension ?? 'unjudged'}`);
+        for (const r of mine.filter((x) => x.answer).slice(0, 5)) lines.push(`  answered ${where(r)} "${clip(r.partTitle, 60)}": «${clip(r.answer ?? '', 160)}» → ${r.correct === null ? (r.comprehension ?? 'unjudged') : r.correct ? 'correct' : 'incorrect'}`);
       }
+      const graded = evaluationText(evals, s.id, secs, clip);
+      if (graded) lines.push(`  lesson evaluations: ${graded}`);
       const miscon = list(s.memory.misconceptions).slice(-5);
       if (miscon.length) lines.push(`  tutor notes, misconceptions: ${miscon.map((x) => clip(x, 100)).join('; ')}`);
     }
@@ -142,10 +146,11 @@ export async function loadStudentRecords(db: Db, ownerId: string): Promise<{ tex
   // Exercises and tests on courses this owner teaches (whoever on the staff set them): each learner's progress,
   // score and the questions they missed (learners only by tag; answer keys never included).
   const ex = await db
-    .select({ assignmentId: exerciseAssignments.id, title: exercises.title, exerciseId: exercises.id, courseTitle: courses.title, studentId: exerciseAssignments.studentId, status: exerciseAssignments.status, score: exerciseAssignments.score, answered: exerciseAssignments.currentIndex, completedAt: exerciseAssignments.completedAt, total: sql<number>`(select count(*)::int from ${exerciseQuestions} q where q.exercise_id = ${exercises.id})` })
+    .select({ assignmentId: exerciseAssignments.id, title: exercises.title, exerciseId: exercises.id, courseTitle: courses.title, studentId: exerciseAssignments.studentId, status: exerciseAssignments.status, score: exerciseAssignments.score, firstScore: exerciseAssignments.firstScore, kind: exercises.kind, lessonTitle: courseLessons.title, answered: exerciseAssignments.currentIndex, completedAt: exerciseAssignments.completedAt, total: sql<number>`(select count(*)::int from ${exerciseQuestions} q where q.exercise_id = ${exercises.id})` })
     .from(exerciseAssignments)
     .innerJoin(exercises, eq(exercises.id, exerciseAssignments.exerciseId))
     .innerJoin(courses, eq(courses.id, exercises.courseId))
+    .leftJoin(courseLessons, eq(courseLessons.id, exercises.lessonId))
     .where(or(eq(exercises.ownerId, ownerId), canTeach(ownerId)))
     .orderBy(desc(exercises.createdAt))
     .limit(MAX_RESULTS);
@@ -166,13 +171,35 @@ export async function loadStudentRecords(db: Db, ownerId: string): Promise<{ tex
       const rows = mine.filter((r) => r.exerciseId === id);
       const done = rows.filter((r) => r.status === 'completed');
       const avg = done.length ? ` (class average ${Math.round((done.reduce((n, r) => n + (r.score ?? 0), 0) / done.length) * 100)}%, ${done.length}/${rows.length} completed)` : '';
-      lines.push(`- "${clip(rows[0]?.title ?? '', 100)}" in "${clip(rows[0]?.courseTitle ?? '', 80)}", ${rows[0]?.total ?? 0} questions${avg}`);
+      const imp = rows[0]?.kind === 'improvement' ? `, improvement exercise for lesson "${clip(rows[0].lessonTitle ?? '', 80)}"` : '';
+      lines.push(`- "${clip(rows[0]?.title ?? '', 100)}" in "${clip(rows[0]?.courseTitle ?? '', 80)}"${imp}, ${rows[0]?.total ?? 0} questions${avg}`);
       for (const r of rows) {
         const tag = roster.tags.get(r.studentId) ?? '?';
-        const state = r.status === 'completed' ? `completed ${r.completedAt?.toISOString().slice(0, 10) ?? ''}, score ${Math.round((r.score ?? 0) * 100)}%` : r.status === 'assigned' ? 'not started' : `${r.answered}/${r.total} answered`;
+        const state = r.status === 'completed' ? `completed ${r.completedAt?.toISOString().slice(0, 10) ?? ''}, score ${Math.round((r.score ?? 0) * 100)}% with help, ${Math.round((r.firstScore ?? 0) * 100)}% at the first try` : r.status === 'assigned' ? 'not started' : `${r.answered}/${r.total} answered`;
         const wrong = missed.filter((m) => m.assignmentId === r.assignmentId).slice(0, 5);
         lines.push(`  [${tag}] ${state}${wrong.length ? `; missed ${wrong.map((m) => `Q${m.position + 1} "${clip(m.prompt, 70)}"${m.skipped ? ' (skipped)' : ''}`).join('; ')}` : ''}`);
       }
+    }
+  }
+  // Exams this owner wrote: each learner's first graded attempt (the one evaluation uses) and the attempt count.
+  const tries = await db
+    .select({ examId: exams.id, title: exams.title, studentId: examAttempts.studentId, number: examAttempts.number, status: examAttempts.status, score: examAttempts.score, max: examAttempts.maxScore, needsReview: examAttempts.needsReview })
+    .from(examAttempts)
+    .innerJoin(exams, eq(exams.id, examAttempts.examId))
+    .where(eq(exams.ownerId, ownerId))
+    .orderBy(asc(examAttempts.number))
+    .limit(MAX_RESULTS);
+  const examRows = tries.filter((t) => roster.tags.has(t.studentId));
+  if (examRows.length) {
+    lines.push('Exams (first graded attempt per learner)');
+    for (const id of [...new Set(examRows.map((r) => r.examId))]) {
+      const rows = examRows.filter((r) => r.examId === id);
+      const per = [...new Set(rows.map((r) => r.studentId))].map((sid) => {
+        const own = rows.filter((r) => r.studentId === sid);
+        const first = own.find((r) => r.status === 'graded');
+        return `[${roster.tags.get(sid) ?? '?'}] ${first ? `${first.score ?? 0}/${first.max}${first.needsReview ? ' (needs review)' : ''}` : 'not graded yet'}${own.length > 1 ? `, ${own.length} attempts` : ''}`;
+      });
+      lines.push(`- "${clip(rows[0]?.title ?? '', 100)}": ${per.join('; ')}`);
     }
   }
   let text = lines.join('\n');

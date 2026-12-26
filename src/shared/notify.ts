@@ -2,7 +2,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { notifications } from '../db/schema.js';
 
-export type NotificationKind = 'exercise_assigned' | 'course_invite' | 'message' | 'organization_invite' | 'course_assigned' | 'class_invite';
+export type NotificationKind = 'exercise_assigned' | 'course_invite' | 'message' | 'organization_invite' | 'course_assigned' | 'class_invite' | 'exam_published';
 type Entry = { userId: string; kind: NotificationKind; targetId: string; text: string };
 
 /** Adds in-app notifications. `collapse`: skip users who still have an unread one for the same target (chat threads). */

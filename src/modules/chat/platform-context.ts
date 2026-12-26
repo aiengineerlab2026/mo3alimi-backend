@@ -1,6 +1,7 @@
 import { and, asc, count, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { classCourses, classes, classStudents, courseMembers, courses, courseLessons, courseStaff, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, organizationTeachers, teachingParts, users } from '../../db/schema.js';
+import { examAttempts, exams, classCourses, classes, classStudents, courseMembers, courses, courseLessons, courseStaff, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, organizationTeachers, teachingParts, users } from '../../db/schema.js';
+import { evaluationText, loadEvaluations } from './lesson-evaluations.js';
 import type { AuthUser } from '../../shared/http/access.js';
 import { discoverable } from '../courses/course-access.js';
 import { neutralizeCatalog } from './teacher-catalog.js';
@@ -115,7 +116,7 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     .limit(MAX_COURSES);
   const ids = [...new Set(mine.map((m) => m.courseId))];
   const sessionIds = mine.flatMap((m) => (m.sessionId ? [m.sessionId] : []));
-  const [secs, results, myClasses, assigned] = await Promise.all([
+  const [secs, results, myClasses, assigned, evals] = await Promise.all([
     // Part counts by join + group (a correlated subquery here would resolve an unqualified "id" to the part's own id).
     ids.length
       ? db
@@ -126,7 +127,7 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
           .groupBy(courseLessons.id)
           .orderBy(asc(courseLessons.position))
       : [],
-    sessionIds.length ? db.select({ sessionId: learningResults.sessionId, lessonId: learningResults.lessonId, partIndex: learningResults.partIndex, partTitle: learningResults.partTitle, comprehension: learningResults.comprehension, skipped: learningResults.skipped }).from(learningResults).where(inArray(learningResults.sessionId, sessionIds)) : [],
+    sessionIds.length ? db.select({ sessionId: learningResults.sessionId, lessonId: learningResults.lessonId, partIndex: learningResults.partIndex, partTitle: learningResults.partTitle, comprehension: learningResults.comprehension, skipped: learningResults.skipped, correct: learningResults.correct }).from(learningResults).where(inArray(learningResults.sessionId, sessionIds)) : [],
     db
       .select({ id: classes.id, name: classes.name, organization: users.displayName, status: classStudents.status })
       .from(classStudents)
@@ -140,6 +141,7 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
       .from(classCourses)
       .innerJoin(classStudents, and(eq(classStudents.classId, classCourses.classId), eq(classStudents.studentId, userId)))
       .innerJoin(courses, eq(courses.id, classCourses.courseId)),
+    loadEvaluations(db, sessionIds),
   ]);
 
   // The part each learner is on, by name, so the assistant can say "part 3 "Title"" and not a bare number.
@@ -177,6 +179,11 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     lines.push(
       `  - ${field(m.title, 120)} by ${by}${m.viaClass ? ', through your class' : ''}: progress ${percent}% (${partsDone} of ${total} parts done); ${state}${done.length ? `; ${done.length} parts done, ${done.filter((r) => r.comprehension === 'understood').length} understood, ${done.filter((r) => r.skipped).length} skipped` : ''}${hard.length ? `; review: ${hard.map((r) => `lesson ${inCourse.findIndex((x) => x.id === r.lessonId) + 1} part ${r.partIndex + 1} "${field(r.partTitle, 60)}"`).join(', ')}` : ''}`,
     );
+    const graded = m.sessionId ? evaluationText(evals, m.sessionId, inCourse, field) : '';
+    if (graded) lines.push(`    lesson evaluations: ${graded}`);
+    // Per question part of the unfinished lesson, so a single part can be evaluated too.
+    const parts = m.status === 'active' ? done.filter((r) => r.lessonId === m.lessonId && r.correct !== null).sort((a, b) => a.partIndex - b.partIndex) : [];
+    if (parts.length) lines.push(`    current lesson answers: ${parts.map((r) => `part ${r.partIndex + 1} "${field(r.partTitle, 60)}": ${r.correct ? 'correct' : 'incorrect'}`).join('; ')}`);
     const miscon = (Array.isArray(m.memory?.misconceptions) ? m.memory.misconceptions : []).filter((x): x is string => typeof x === 'string').slice(-3);
     if (miscon.length) lines.push(`    tutor notes: ${miscon.map((x) => field(x, 100)).join('; ')}`);
   }
@@ -213,6 +220,23 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     for (const a of missed.filter((x) => x.assignmentId === r.id).slice(0, 5)) {
       const chosen = a.options?.find((o) => o.id === a.answer)?.text ?? a.answer ?? '';
       lines.push(`    missed Q${a.position + 1} "${field(a.prompt, 90)}": ${a.skipped ? 'skipped' : `answered «${field(chosen, 80)}»`}${a.feedback ? `; feedback: ${field(a.feedback, 160)}` : ''}`);
+    }
+  }
+
+  // Own exam attempts, first attempt first: what the learner already saw on their results page, no keys.
+  const tries = await db
+    .select({ examId: exams.id, title: exams.title, number: examAttempts.number, status: examAttempts.status, score: examAttempts.score, max: examAttempts.maxScore, needsReview: examAttempts.needsReview })
+    .from(examAttempts)
+    .innerJoin(exams, eq(exams.id, examAttempts.examId))
+    .where(eq(examAttempts.studentId, userId))
+    .orderBy(desc(examAttempts.startedAt))
+    .limit(MAX_EXERCISES);
+  if (tries.length) {
+    lines.push('Your exams (first attempt counts for evaluation):');
+    for (const id of [...new Set(tries.map((t) => t.examId))]) {
+      const mine = tries.filter((t) => t.examId === id).sort((a, b) => a.number - b.number);
+      const shown = mine.map((t) => (t.status === 'graded' ? `attempt ${t.number}: ${t.score ?? 0}/${t.max}${t.needsReview ? ' (provisional, teacher review pending)' : ''}` : `attempt ${t.number}: ${t.status === 'in_progress' ? 'in progress (do not solve it)' : 'being graded'}`));
+      lines.push(`  - "${field(mine[0]?.title ?? '', 100)}": ${shown.join('; ')}`);
     }
   }
   return lines;

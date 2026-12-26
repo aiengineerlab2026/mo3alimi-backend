@@ -1,5 +1,6 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
+import { RATINGS } from './evaluation.js';
 import { requireUser } from '../../shared/http/access.js';
 import type { CommunityService } from './community.service.js';
 
@@ -18,6 +19,7 @@ const courseCard = z.object({
   logoAt: z.string().nullable(),
   bannerAt: z.string().nullable(),
   lessonCount: z.number().int(),
+  grade: z.string(),
   owner: z.object({ id: z.uuid(), displayName: z.string(), role: z.enum(['admin', 'teacher', 'student', 'organization']) }),
 });
 const progress = z.object({
@@ -27,6 +29,7 @@ const progress = z.object({
   partIndex: z.number().int(),
   percent: z.number().int(),
   lastActiveAt: z.date().nullable(),
+  evaluations: z.array(z.object({ lessonId: z.uuid(), lessonIndex: z.number().int(), rating: z.enum(RATINGS).nullable(), correct: z.number().int(), questions: z.number().int(), completedQuestions: z.number().int(), completedParts: z.number().int(), understoodParts: z.number().int(), advancedQuestions: z.number().int(), completed: z.boolean() })),
 });
 const overview = courseCard.extend({
   targetAudience: z.string(),
@@ -43,6 +46,7 @@ const membersView = z.object({
   members: z.array(z.object({ userId: z.uuid(), displayName: z.string(), role: z.enum(['admin', 'teacher', 'student', 'organization']), joinedAt: z.date(), progress })),
   invites: z.array(z.object({ id: z.uuid(), userId: z.uuid(), displayName: z.string(), createdAt: z.date() })),
 });
+const analyticsQuestion = z.object({ partIndex: z.number().int(), title: z.string(), answered: z.number().int(), firstTryAccuracy: z.number().int().nullable(), understoodAccuracy: z.number().int().nullable(), avgAnswers: z.number().nullable() });
 const profileCourse = courseCard.extend({ profileVisible: z.boolean() });
 const profileView = z.object({
   id: z.uuid(),
@@ -84,6 +88,23 @@ export const communityRoutes: FastifyPluginAsyncZod<{ community: CommunityServic
   );
 
   /* the course owner: members, invites */
+  app.get(
+    '/courses/:id/analytics',
+    {
+      config: owner,
+      schema: {
+        tags,
+        params: idParam,
+        response: {
+          200: z.object({
+            lessons: z.array(z.object({ id: z.uuid(), index: z.number().int(), title: z.string(), answered: z.number().int(), firstTryAccuracy: z.number().int().nullable(), questions: z.array(analyticsQuestion) })),
+            weakest: z.array(analyticsQuestion.extend({ lessonIndex: z.number().int(), lessonTitle: z.string() })),
+          }),
+        },
+      },
+    },
+    (req) => community.analytics(requireUser(req), req.params.id),
+  );
   app.get('/courses/:id/members', { config: owner, schema: { tags, params: idParam, response: { 200: membersView } } }, (req) => community.members(requireUser(req), req.params.id));
   app.post(
     '/courses/:id/invites',

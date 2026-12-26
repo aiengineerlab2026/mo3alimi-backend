@@ -24,6 +24,8 @@ import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/
 import { coursesRoutes } from './modules/courses/courses.routes.js';
 import { videosRoutes } from './modules/courses/videos.routes.js';
 import { communityRoutes } from './modules/courses/community.routes.js';
+import { examsRoutes } from './modules/exams/exams.routes.js';
+import { createExamsService, EXAM_GENERATE_JOB, EXAM_GRADE_JOB } from './modules/exams/exams.service.js';
 import { exercisesRoutes } from './modules/exercises/exercises.routes.js';
 import { createExercisesService, EXERCISE_JOB } from './modules/exercises/exercises.service.js';
 import { messagesRoutes } from './modules/messages/messages.routes.js';
@@ -128,8 +130,11 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
   const tutoring = createTutoringService(db, ai, courses, videos);
-  const exercises = createExercisesService(db, ai, queue);
+  const exercises = createExercisesService(db, ai, queue, (user, courseId, query, k) => courses.retrieveForCourse(user, courseId, query, k));
   await queue.register(EXERCISE_JOB, ({ id }) => exercises.runGeneration(id));
+  const exams = createExamsService(db, ai, queue);
+  await queue.register(EXAM_GENERATE_JOB, ({ id }) => exams.runGeneration(id));
+  await queue.register(EXAM_GRADE_JOB, ({ id }) => exams.runGrading(id));
 
   await app.register(helmet, {
     contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
@@ -156,13 +161,14 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
 
   await app.register(healthRoutes, { db });
   await app.register(authRoutes, { prefix: '/api/v1', auth });
-  await app.register(chatRoutes, { prefix: '/api/v1', db, ai, courses });
+  await app.register(chatRoutes, { prefix: '/api/v1', db, ai, courses, exercises });
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });
   await app.register(videosRoutes, { prefix: '/api/v1', videos, courses });
   await app.register(communityRoutes, { prefix: '/api/v1', community: createCommunityService(db) });
   await app.register(exercisesRoutes, { prefix: '/api/v1', exercises });
+  await app.register(examsRoutes, { prefix: '/api/v1', exams });
   await app.register(messagesRoutes, { prefix: '/api/v1', messages: createMessagesService(db) });
   await app.register(organizationsRoutes, { prefix: '/api/v1', organizations: createOrganizationsService(db) });
   await app.register(notificationsRoutes, { prefix: '/api/v1', db });

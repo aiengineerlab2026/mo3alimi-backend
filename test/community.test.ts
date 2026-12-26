@@ -234,6 +234,12 @@ describe("teacher assistant and learners' performance", () => {
     expect(sent).toContain('skipped 1');
     expect(sent).not.toContain('Lina');
     expect(events.filter((e) => e.event === 'delta').map((e) => (e.data as { text: string }).text).join('')).toBe('Lina Haddad skipped the intro.');
+    // The first message gets an AI title: the learner goes to the model as a tag and comes back as a name.
+    expect(events.find((e) => e.event === 'title')?.data).toEqual({ title: 'Chat about Lina Haddad and maths' });
+    expect(JSON.stringify(provider.titleCalls.at(-1)?.messages)).toContain('<first_message>How is [S1] doing?');
+    expect(JSON.stringify(provider.titleCalls)).not.toContain('Lina');
+    const list = (await app.inject({ method: 'GET', url: '/api/v1/conversations', headers: h.t1 })).json<{ items: { title: string }[] }>();
+    expect(list.items[0]?.title).toBe('Chat about Lina Haddad and maths');
 
     // A progress chart for a learner: the model's numbers are replaced by the real ones, and the tag by the name.
     setChatReply('Here:\n```progress\n{"learner": "[S1]", "course": "Physics", "percent": 100, "done": 0, "total": 0}\n```');

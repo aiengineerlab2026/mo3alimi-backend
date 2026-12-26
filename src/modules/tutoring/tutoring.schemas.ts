@@ -69,6 +69,7 @@ export const tutorTurnOutput = z.preprocess(
       .nullable()
       .default(null)
       .describe('How the learner answers the question that ends this reply, or null when it asks nothing.'),
+    advancedQuestion: z.boolean().default(false).describe('True only when <learner_message> is a good, advanced question on the lesson topic.'),
     illustration: z.string().trim().max(300).nullable().default(null).describe('A short description of one picture that would help this reply, or null.'),
     memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
   }),

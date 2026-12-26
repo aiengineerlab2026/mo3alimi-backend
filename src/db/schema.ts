@@ -196,6 +196,8 @@ export const courses = app
       title: text('title').notNull(),
       language: text('language').notNull(), // ar | en
       description: text('description').notNull().default(''),
+      // Optional school grade the course is for (free text, e.g. "Grade 4"); '' = not set.
+      grade: text('grade').notNull().default(''),
       // Narration voice: 'auto' (the owner's cloned voice when they have one), 'mine', or a prebuilt voice name.
       narrationVoice: text('narration_voice').notNull().default('auto'),
       // TTS locale for the course language ('' = the language's default, e.g. ar-XA Modern Standard Arabic).
@@ -784,9 +786,46 @@ export const learningResults = app
       skipped: boolean('skipped').notNull().default(false),
       // The learner's latest answer to the part's question (clipped).
       answer: text('answer'),
+      // The first judged answer to the part's question: true/false; null = not a question part, or not answered yet.
+      correct: boolean('correct'),
+      // How many times the learner answered the part's question (the first answer is the one `correct` judges).
+      answerAttempts: integer('answer_attempts').notNull().default(0),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
     (t) => [primaryKey({ columns: [t.sessionId, t.lessonId, t.partIndex] }), index('learning_results_lesson_idx').on(t.lessonId)],
+  )
+  .enableRLS();
+
+/**
+ * A learner's evaluation for one lesson of their course session: how many of its questions they answered correctly
+ * (first answer counts), and the rating given when they finish the lesson.
+ */
+export const lessonEvaluations = app
+  .table(
+    'lesson_evaluations',
+    {
+      sessionId: uuid('session_id')
+        .notNull()
+        .references(() => learningSessions.id, { onDelete: 'cascade' }),
+      lessonId: uuid('lesson_id')
+        .notNull()
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
+      questions: integer('questions').notNull().default(0),
+      // Questions done so far (answered, or their part passed): what an unfinished lesson is evaluated on.
+      completedQuestions: integer('completed_questions').notNull().default(0),
+      // Explanation parts (no question) done so far, and how many of those were understood: the basis before any
+      // question is done, and for lessons without questions.
+      completedParts: integer('completed_parts').notNull().default(0),
+      understoodParts: integer('understood_parts').notNull().default(0),
+      correct: integer('correct').notNull().default(0),
+      // excellent | very_good | good | fair; null until the lesson is finished, or when it has no questions.
+      rating: text('rating'),
+      // Good, advanced questions on the lesson topic the learner asked (a bonus; never lowers the rating).
+      advancedQuestions: integer('advanced_questions').notNull().default(0),
+      completedAt: timestamp('completed_at', { withTimezone: true }),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [primaryKey({ columns: [t.sessionId, t.lessonId] }), index('lesson_evaluations_lesson_idx').on(t.lessonId)],
   )
   .enableRLS();
 
@@ -804,6 +843,9 @@ export const exercises = app
       courseId: uuid('course_id')
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
+      // Improvement exercises practise one completed lesson's weaknesses for one learner.
+      kind: text('kind').notNull().default('practice'), // practice | improvement
+      lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'set null' }),
       title: text('title').notNull().default(''),
       description: text('description').notNull(),
       focus: text('focus').notNull().default(''),
@@ -812,12 +854,14 @@ export const exercises = app
       // Chosen learners; re-checked against course membership when assigned.
       recipients: jsonb('recipients').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
       status: text('status').notNull().default('generating'), // generating | draft | assigned | failed
+      // Set by the chat's "assign improvement exercises" pill: assign to the recipients as soon as the questions are written.
+      assignOnReady: boolean('assign_on_ready').notNull().default(false),
       lastError: text('last_error'),
       assignedAt: timestamp('assigned_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('exercises_owner_idx').on(t.ownerId, t.createdAt), index('exercises_course_idx').on(t.courseId)],
+    (t) => [index('exercises_owner_idx').on(t.ownerId, t.createdAt), index('exercises_course_idx').on(t.courseId), index('exercises_lesson_idx').on(t.lessonId)],
   )
   .enableRLS();
 
@@ -831,12 +875,17 @@ export const exerciseQuestions = app
         .notNull()
         .references(() => exercises.id, { onDelete: 'cascade' }),
       position: integer('position').notNull(),
-      type: text('type').notNull(), // multiple_choice | true_false | short_answer | essay
+      type: text('type').notNull(), // multiple_choice | true_false | short_answer | essay | matching
       prompt: text('prompt').notNull(),
       options: jsonb('options').$type<PartOption[]>(),
       correctOptionId: text('correct_option_id'),
+      // Matching: the pairs (key) and the order the right column is shown in (shuffle[k] = pair shown at k).
+      pairs: jsonb('pairs').$type<ExamPair[]>(),
+      shuffle: jsonb('shuffle').$type<number[]>(),
       expectedAnswer: text('expected_answer'),
       rubric: text('rubric'),
+      hint: text('hint'), // shown after a wrong try; never the answer
+      objective: text('objective').notNull().default(''), // the learning objective it practises
     },
     (t) => [uniqueIndex('exercise_questions_position_uq').on(t.exerciseId, t.position)],
   )
@@ -856,7 +905,14 @@ export const exerciseAssignments = app
         .references(() => users.id, { onDelete: 'cascade' }),
       status: text('status').notNull().default('assigned'), // assigned | in_progress | completed
       currentIndex: integer('current_index').notNull().default(0),
-      score: real('score'), // 0..1 average, set when completed
+      // Wrong tries on the current question and the hint shown for the latest one (reset on each new question).
+      tries: integer('tries').notNull().default(0),
+      hint: text('hint'),
+      // The tutor's lead-in for the current question (AI, from the lesson material) and the index it was written for.
+      intro: text('intro'),
+      introFor: integer('intro_for'),
+      score: real('score'), // 0..1 average, set when completed (eventual answers, assisted ones included)
+      firstScore: real('first_score'), // 0..1 share right at the first try, set when completed
       startedAt: timestamp('started_at', { withTimezone: true }),
       completedAt: timestamp('completed_at', { withTimezone: true }),
       createdAt: createdAt(),
@@ -876,13 +932,133 @@ export const exerciseAnswers = app
         .references(() => exerciseAssignments.id, { onDelete: 'cascade' }),
       position: integer('position').notNull(),
       answer: text('answer'), // free text, or the chosen option id
-      skipped: boolean('skipped').notNull().default(false),
-      score: real('score').notNull().default(0), // 0..1
+      skipped: boolean('skipped').notNull().default(false), // "I can't answer": the answer was shown
+      score: real('score').notNull().default(0), // 0..1, the final try
+      attempts: integer('attempts').notNull().default(1),
+      firstCorrect: boolean('first_correct').notNull().default(false), // right without any help
       feedback: text('feedback').notNull().default(''),
       aiJudged: boolean('ai_judged').notNull().default(false),
       createdAt: createdAt(),
     },
     (t) => [primaryKey({ columns: [t.assignmentId, t.position] })],
+  )
+  .enableRLS();
+
+/* ───────────── Exams (marked, timed, graded; admin exams form a library organizations clone) ───────────── */
+
+export type ExamPair = { left: string; right: string };
+/** A learner's answer: free text, a chosen option id, or for matching the displayed right index chosen per left. */
+export type ExamAnswerValue = string | number[];
+
+/** An exam a teacher builds in the chat: a draft until published. The course/lesson link is optional. */
+export const exams = app
+  .table(
+    'exams',
+    {
+      id: id(),
+      ownerId: uuid('owner_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      courseId: uuid('course_id').references(() => courses.id, { onDelete: 'set null' }),
+      lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'set null' }),
+      title: text('title').notNull(),
+      language: text('language').$type<'ar' | 'en'>().notNull().default('en'),
+      totalMarks: integer('total_marks').notNull(),
+      status: text('status').$type<'draft' | 'published'>().notNull().default('draft'),
+      dueAt: timestamp('due_at', { withTimezone: true }),
+      timeLimitMinutes: integer('time_limit_minutes'),
+      maxAttempts: integer('max_attempts').notNull().default(1),
+      // Chosen learners; empty with a course = every member of the course.
+      recipients: jsonb('recipients').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      generating: boolean('generating').notNull().default(false),
+      // The teacher's latest AI request (what to generate), read by the background job.
+      aiRequest: jsonb('ai_request').$type<{ instruction: string; count: number; types: string[] } | null>(),
+      lastError: text('last_error'),
+      // The library exam this one was cloned from.
+      sourceExamId: uuid('source_exam_id'),
+      publishedAt: timestamp('published_at', { withTimezone: true }),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('exams_owner_idx').on(t.ownerId, t.createdAt), index('exams_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
+/** Exam question. Keys (correct option, pairs order, expected answer, rubric) are private: never sent to learners before results. */
+export const examQuestions = app
+  .table(
+    'exam_questions',
+    {
+      id: id(),
+      examId: uuid('exam_id')
+        .notNull()
+        .references(() => exams.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      type: text('type').$type<'free_text' | 'multiple_choice' | 'matching'>().notNull(),
+      prompt: text('prompt').notNull(),
+      marks: integer('marks').notNull(),
+      options: jsonb('options').$type<PartOption[]>(),
+      correctOptionId: text('correct_option_id'),
+      // Matching: the correct pairs, and the order the right column is shown in (shuffle[k] = pair index shown at k).
+      pairs: jsonb('pairs').$type<ExamPair[]>(),
+      shuffle: jsonb('shuffle').$type<number[]>(),
+      expectedAnswer: text('expected_answer'),
+      rubric: text('rubric'),
+      // What it assesses, for weaknesses by lesson and topic.
+      lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'set null' }),
+      topic: text('topic').notNull().default(''),
+      source: text('source').$type<'manual' | 'ai'>().notNull().default('manual'),
+    },
+    (t) => [index('exam_questions_exam_idx').on(t.examId, t.position)],
+  )
+  .enableRLS();
+
+/** One learner's attempt. `endsAt`: the time limit or due date, whichever comes first (null = no limit). */
+export const examAttempts = app
+  .table(
+    'exam_attempts',
+    {
+      id: id(),
+      examId: uuid('exam_id')
+        .notNull()
+        .references(() => exams.id, { onDelete: 'cascade' }),
+      studentId: uuid('student_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      number: integer('number').notNull(),
+      status: text('status').$type<'in_progress' | 'grading' | 'graded'>().notNull().default('in_progress'),
+      startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+      endsAt: timestamp('ends_at', { withTimezone: true }),
+      submittedAt: timestamp('submitted_at', { withTimezone: true }),
+      score: real('score'),
+      maxScore: integer('max_score').notNull(),
+      // AI-graded or ungraded answers wait for the teacher; until then their marks are provisional.
+      needsReview: boolean('needs_review').notNull().default(false),
+      reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    },
+    (t) => [uniqueIndex('exam_attempts_uq').on(t.examId, t.studentId, t.number), index('exam_attempts_student_idx').on(t.studentId, t.startedAt)],
+  )
+  .enableRLS();
+
+/** A learner's answer to one question and its marks: auto (choice, matching), ai (provisional) or teacher. */
+export const examAnswers = app
+  .table(
+    'exam_answers',
+    {
+      attemptId: uuid('attempt_id')
+        .notNull()
+        .references(() => examAttempts.id, { onDelete: 'cascade' }),
+      questionId: uuid('question_id')
+        .notNull()
+        .references(() => examQuestions.id, { onDelete: 'cascade' }),
+      answer: jsonb('answer').$type<ExamAnswerValue>(),
+      marks: real('marks'), // null = not graded yet
+      feedback: text('feedback').notNull().default(''),
+      gradedBy: text('graded_by').$type<'auto' | 'ai' | 'teacher'>(),
+      aiMarks: real('ai_marks'),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [primaryKey({ columns: [t.attemptId, t.questionId] }), index('exam_answers_question_idx').on(t.questionId)],
   )
   .enableRLS();
 

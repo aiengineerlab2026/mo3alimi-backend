@@ -260,6 +260,48 @@
       "when": 1798292372358,
       "tag": "0036_one_student_session",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1798305876410,
+      "tag": "0037_lesson_evaluations",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1798306797295,
+      "tag": "0038_evaluation_so_far",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1798307334911,
+      "tag": "0039_evaluation_parts",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1798308494639,
+      "tag": "0040_exams",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1798310460932,
+      "tag": "0041_improvement_exercises",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1798315272729,
+      "tag": "0042_exercise_auto_assign",
+      "breakpoints": true
     }
   ]
 }

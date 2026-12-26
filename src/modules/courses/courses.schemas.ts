@@ -58,8 +58,8 @@ const narrationVoice = z.enum(NARRATION_VOICES);
 export const ACCENTS = { ar: ['ar-XA', 'ar-EG'], en: ['en-US', 'en-GB', 'en-IN', 'en-AU'] } as const;
 const narrationAccent = z.enum(['', ...ACCENTS.ar, ...ACCENTS.en]);
 
-export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
-export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional(), visibility: z.enum(['private', 'public']).optional(), profileVisible: z.boolean().optional() });
+export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), grade: text(40).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), grade: text(40).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional(), visibility: z.enum(['private', 'public']).optional(), profileVisible: z.boolean().optional() });
 export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
 /** general = no documents; the other two ground generation in the selected document ranges. */
@@ -199,6 +199,7 @@ export const courseView = z.object({
   title: z.string(),
   language: lang,
   description: z.string(),
+  grade: z.string(),
   audience: audienceSettings,
   narrationVoice: z.string(),
   narrationAccent: z.string(),

@@ -7,7 +7,7 @@ import { requireUser } from '../../shared/http/access.js';
 
 const anyone = { access: { roles: ['admin', 'teacher', 'student', 'organization'] as const } };
 const tags = ['notifications'];
-const item = z.object({ id: z.uuid(), kind: z.enum(['exercise_assigned', 'course_invite', 'message', 'organization_invite', 'course_assigned', 'class_invite']), targetId: z.uuid(), text: z.string(), read: z.boolean(), createdAt: z.date() });
+const item = z.object({ id: z.uuid(), kind: z.enum(['exercise_assigned', 'course_invite', 'message', 'organization_invite', 'course_assigned', 'class_invite', 'exam_published']), targetId: z.uuid(), text: z.string(), read: z.boolean(), createdAt: z.date() });
 
 /** The caller's own notifications only (filtered by user in SQL). */
 export const notificationsRoutes: FastifyPluginAsyncZod<{ db: Db }> = async (app, { db }) => {

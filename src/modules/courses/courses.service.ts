@@ -57,6 +57,9 @@ import { partClips } from './speech-script.js';
 import { anchorCues, bindCues, bindDiagrams, bindFocus, pruneUnmapped, unmappedNodes, diagramFocusSchema, putDiagramBody, readDiagrams, lessonDiagramSchema, type DiagramFocus, type LessonDiagram } from './diagrams.js';
 import { missingFlowDescriptions, parseFlowText } from './flow-text.js';
 
+/** Increasing timestamps for rows inserted together (Date.now() never goes back, +i keeps them apart). */
+const inOrder = (i: number) => new Date(Date.now() + i);
+
 export const GENERATE_JOB = 'lesson.generate';
 export const LOGO_JOB = 'course.logo';
 export const BANNER_JOB = 'course.banner';
@@ -380,7 +383,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .orderBy(asc(teachingParts.position));
       return {
         isOwner,
-        course: { id: course.id, title: course.title, language: course.language as 'ar' | 'en', description: course.description, accent: course.narrationAccent },
+        course: { id: course.id, title: course.title, language: course.language as 'ar' | 'en', description: course.description, grade: course.grade, accent: course.narrationAccent },
         audience: audiencePrompt(effectiveAudience(readAudience(course.audience), lesson.targetAudience, readOverride(lesson.audienceOverride))),
         sourceMode: lesson.sourceMode,
         lesson: {
@@ -514,7 +517,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     },
 
     async createCourse(owner: Owner, input: z.output<typeof createCourseBody>) {
-      const [c] = await db.insert(courses).values({ ownerId: owner.id, title: input.title, language: input.language, description: input.description, audience: input.audience }).returning();
+      const [c] = await db.insert(courses).values({ ownerId: owner.id, title: input.title, language: input.language, description: input.description, grade: input.grade, audience: input.audience }).returning();
       // No logo uploaded: AI draws a default one in the background (the course works without it meanwhile).
       if (input.aiLogo) await queue.send(LOGO_JOB, { id: must(c).id });
       if (input.aiBanner) await queue.send(BANNER_JOB, { id: must(c).id });
@@ -567,6 +570,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           ...(input.title !== undefined && { title: input.title }),
           ...(input.language && { language: input.language }),
           ...(input.description !== undefined && { description: input.description }),
+          ...(input.grade !== undefined && { grade: input.grade }),
           ...(input.audience && { audience: input.audience }),
           ...(input.narrationVoice && { narrationVoice: input.narrationVoice }),
           ...(input.visibility && { visibility: input.visibility }),
@@ -720,7 +724,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
           })
           .returning({ id: courseLessons.id });
         const sid = must(s).id;
-        if (input.references.length) await tx.insert(lessonReferences).values(input.references.map((r) => ({ lessonId: sid, ...r })));
+        // One timestamp per row (1 ms apart): references are read back ordered by createdAt, in the teacher's order.
+        if (input.references.length) await tx.insert(lessonReferences).values(input.references.map((r, i) => ({ lessonId: sid, ...r, createdAt: inOrder(i) })));
         return sid;
       });
       await touchCourse(c.id);
@@ -1097,7 +1102,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         const newId = must(copy).id;
         if (parts.length) await tx.insert(teachingParts).values(parts.map((p) => ({ ...withoutIdentity(p), lessonId: newId })));
         const refs = await tx.select().from(lessonReferences).where(eq(lessonReferences.lessonId, lesson.id));
-        if (refs.length) await tx.insert(lessonReferences).values(refs.map((r) => ({ lessonId: newId, documentId: r.documentId, fromUnit: r.fromUnit, toUnit: r.toUnit, showDuringExplanation: r.showDuringExplanation })));
+        if (refs.length) await tx.insert(lessonReferences).values(refs.map((r, i) => ({ lessonId: newId, documentId: r.documentId, fromUnit: r.fromUnit, toUnit: r.toUnit, showDuringExplanation: r.showDuringExplanation, createdAt: inOrder(i) })));
         return newId;
       });
       await touchCourse(lesson.courseId);

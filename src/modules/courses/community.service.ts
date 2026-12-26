@@ -3,12 +3,16 @@ import type { Role } from '../../shared/http/access.js';
 import { randomUUID } from 'node:crypto';
 import { and, asc, count, desc, eq, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { courseDocuments, courseImages, courseInvites, courseMembers, courses, courseLessons, learningSessions, lessonReferences, teachingParts, users } from '../../db/schema.js';
+import { courseDocuments, courseImages, courseInvites, courseMembers, courses, courseLessons, learningResults, learningSessions, lessonEvaluations, lessonReferences, teachingParts, users } from '../../db/schema.js';
+import { currentRating, type Rating } from './evaluation.js';
 import { audit } from '../../shared/audit.js';
 import { notify } from '../../shared/notify.js';
 import { AppError, must } from '../../shared/http/errors.js';
 import { withoutIdentity } from './courses.service.js';
 import { readAudience } from './audience.js';
+
+/** Increasing timestamps for rows inserted together (Date.now() never goes back, +i keeps them apart). */
+const inOrder = (i: number) => new Date(Date.now() + i);
 
 type User = { id: string; role: Role };
 type Course = typeof courses.$inferSelect;
@@ -37,6 +41,7 @@ export function createCommunityService(db: Db) {
         id: c.id,
         title: c.title,
         description: c.description,
+        grade: c.grade,
         language: c.language as 'ar' | 'en',
         visibility: c.visibility,
         logoAt: at('logo'),
@@ -49,7 +54,8 @@ export function createCommunityService(db: Db) {
 
   /** Each learner's place in the course (their kind=student session), as lesson/part and a rough percentage. */
   async function progressOf(courseId: string, userIds: string[]) {
-    const out = new Map<string, { status: 'not_started' | 'active' | 'finished'; lessonIndex: number; lessonCount: number; partIndex: number; percent: number; lastActiveAt: Date | null }>();
+    type Evaluation = { lessonId: string; lessonIndex: number; rating: Rating | null; correct: number; questions: number; completedQuestions: number; completedParts: number; understoodParts: number; advancedQuestions: number; completed: boolean };
+    const out = new Map<string, { status: 'not_started' | 'active' | 'finished'; lessonIndex: number; lessonCount: number; partIndex: number; percent: number; lastActiveAt: Date | null; evaluations: Evaluation[] }>();
     const lessons = await db
       .select({ id: courseLessons.id, parts: count(teachingParts.id) })
       .from(courseLessons)
@@ -59,10 +65,11 @@ export function createCommunityService(db: Db) {
       .orderBy(asc(courseLessons.position));
     const sessions = userIds.length
       ? await db
-          .select({ userId: learningSessions.userId, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex, status: learningSessions.status, updatedAt: learningSessions.updatedAt })
+          .select({ id: learningSessions.id, userId: learningSessions.userId, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex, status: learningSessions.status, updatedAt: learningSessions.updatedAt })
           .from(learningSessions)
           .where(and(eq(learningSessions.courseId, courseId), eq(learningSessions.kind, 'student'), inArray(learningSessions.userId, userIds)))
       : [];
+    const evals = sessions.length ? await db.select().from(lessonEvaluations).where(inArray(lessonEvaluations.sessionId, sessions.map((x) => x.id))) : [];
     const learnable = lessons.filter((x) => x.parts > 0);
     for (const u of userIds) {
       const s = sessions.find((x) => x.userId === u);
@@ -70,7 +77,12 @@ export function createCommunityService(db: Db) {
       const parts = learnable[at]?.parts ?? 1;
       const finished = s?.status === 'finished';
       const percent = !s ? 0 : finished ? 100 : Math.round(((Math.max(0, at) + Math.min(1, s.partIndex / parts)) / Math.max(1, learnable.length)) * 100);
-      out.set(u, { status: !s ? 'not_started' : finished ? 'finished' : 'active', lessonIndex: Math.max(0, at), lessonCount: learnable.length, partIndex: s?.partIndex ?? 0, percent, lastActiveAt: s?.updatedAt ?? null });
+      out.set(u, { status: !s ? 'not_started' : finished ? 'finished' : 'active', lessonIndex: Math.max(0, at), lessonCount: learnable.length, partIndex: s?.partIndex ?? 0, percent, lastActiveAt: s?.updatedAt ?? null,
+        evaluations: evals
+          .filter((e) => e.sessionId === s?.id)
+          .map((e) => ({ lessonId: e.lessonId, lessonIndex: lessons.findIndex((x) => x.id === e.lessonId), rating: currentRating(e), correct: e.correct, questions: e.questions, completedQuestions: e.completedQuestions, completedParts: e.completedParts, understoodParts: e.understoodParts, advancedQuestions: e.advancedQuestions, completed: !!e.completedAt }))
+          .sort((a, b) => a.lessonIndex - b.lessonIndex),
+      });
     }
     return out;
   }
@@ -189,6 +201,49 @@ export function createCommunityService(db: Db) {
     },
 
     members,
+
+    /**
+     * How learners did on each lesson's questions with the tutor: right on the first answer, understood in the end,
+     * and how many answers it took. The first answer is the one that counts; later ones show the recovery.
+     */
+    async analytics(owner: User, courseId: string) {
+      const c = await ownCourse(owner, courseId);
+      const lessons = await db.select({ id: courseLessons.id, title: courseLessons.title }).from(courseLessons).where(eq(courseLessons.courseId, c.id)).orderBy(asc(courseLessons.position));
+      const parts = lessons.length
+        ? await db.select({ lessonId: teachingParts.lessonId, title: teachingParts.title, question: teachingParts.question }).from(teachingParts).where(inArray(teachingParts.lessonId, lessons.map((l) => l.id))).orderBy(asc(teachingParts.position))
+        : [];
+      const results = await db
+        .select({ lessonId: learningResults.lessonId, partIndex: learningResults.partIndex, correct: learningResults.correct, comprehension: learningResults.comprehension, answerAttempts: learningResults.answerAttempts })
+        .from(learningResults)
+        .innerJoin(learningSessions, eq(learningSessions.id, learningResults.sessionId))
+        .where(and(eq(learningSessions.courseId, c.id), eq(learningSessions.kind, 'student'), isNotNull(learningResults.correct)));
+      const pct = (n: number, d: number) => (d ? Math.round((n / d) * 100) : null);
+      const out = lessons.map((l, li) => {
+        const own = parts.filter((p) => p.lessonId === l.id);
+        const questions = own.flatMap((p, i) => {
+          if (!p.question) return [];
+          const on = results.filter((r) => r.lessonId === l.id && r.partIndex === i);
+          return [
+            {
+              partIndex: i,
+              title: p.title,
+              answered: on.length,
+              firstTryAccuracy: pct(on.filter((r) => r.correct).length, on.length),
+              understoodAccuracy: pct(on.filter((r) => r.comprehension === 'understood').length, on.length),
+              avgAnswers: on.length ? Math.round((on.reduce((s, r) => s + Math.max(1, r.answerAttempts), 0) / on.length) * 10) / 10 : null,
+            },
+          ];
+        });
+        const on = results.filter((r) => r.lessonId === l.id);
+        return { id: l.id, index: li, title: l.title, questions, answered: on.length, firstTryAccuracy: pct(on.filter((r) => r.correct).length, on.length) };
+      });
+      // Weakest questions first: the lowest first-try accuracy among those answered.
+      const weakest = out
+        .flatMap((l) => l.questions.filter((q) => q.answered).map((q) => ({ lessonIndex: l.index, lessonTitle: l.title, ...q })))
+        .sort((a, b) => (a.firstTryAccuracy ?? 0) - (b.firstTryAccuracy ?? 0))
+        .slice(0, 5);
+      return { lessons: out, weakest };
+    },
 
     /**
      * Invites a list of emails at once. Each email that belongs to an active account gets an invitation (shown in
@@ -335,7 +390,7 @@ export function createCommunityService(db: Db) {
       return db.transaction(async (tx) => {
         const [copy] = await tx
           .insert(courses)
-          .values({ ownerId: user.id, title: c.title, language: c.language, description: c.description, narrationVoice: c.narrationVoice, narrationAccent: c.narrationAccent, audience: c.audience, sourceCourseId: c.id })
+          .values({ ownerId: user.id, title: c.title, language: c.language, description: c.description, grade: c.grade, narrationVoice: c.narrationVoice, narrationAccent: c.narrationAccent, audience: c.audience, sourceCourseId: c.id })
           .returning({ id: courses.id });
         const id = must(copy).id;
         await tx.execute(sql`insert into ${courseImages} (course_id, slot, kind, source, content) select ${id}, slot, kind, source, content from ${courseImages} where course_id = ${c.id}`);
@@ -365,7 +420,7 @@ export function createCommunityService(db: Db) {
           const parts = await tx.select().from(teachingParts).where(eq(teachingParts.lessonId, s.id));
           if (parts.length) await tx.insert(teachingParts).values(parts.map((p) => ({ ...withoutIdentity(p), lessonId: sid, visuals: remap(p.visuals) })));
           const refs = await tx.select().from(lessonReferences).where(eq(lessonReferences.lessonId, s.id));
-          if (refs.length) await tx.insert(lessonReferences).values(refs.map((r) => ({ lessonId: sid, documentId: must(docMap.get(r.documentId)), fromUnit: r.fromUnit, toUnit: r.toUnit, showDuringExplanation: r.showDuringExplanation })));
+          if (refs.length) await tx.insert(lessonReferences).values(refs.map((r, i) => ({ lessonId: sid, documentId: must(docMap.get(r.documentId)), fromUnit: r.fromUnit, toUnit: r.toUnit, showDuringExplanation: r.showDuringExplanation, createdAt: inOrder(i) })));
         }
         return { id };
       });

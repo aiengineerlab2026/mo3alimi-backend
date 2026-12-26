@@ -1,0 +1,1 @@
+ALTER TABLE "app"."lesson_evaluations" ADD COLUMN "completed_questions" integer DEFAULT 0 NOT NULL;

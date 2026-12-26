@@ -77,9 +77,9 @@ describe('LLM configuration', () => {
     expect(gpt.calls).toHaveLength(1);
 
     const usage = await db.select().from(aiUsage);
-    expect(usage.map((u) => u.modelKey).sort()).toEqual(['gemini-flash', 'gpt-sol']);
+    expect(usage.filter((u) => u.feature === 'chat').map((u) => u.modelKey).sort()).toEqual(['gemini-flash', 'gpt-sol']);
     const summary = await app.inject({ url: '/api/v1/admin/ai/usage', headers: admin });
-    expect(summary.json().byModel).toHaveLength(2);
+    expect(summary.json<{ byModel: { feature: string }[] }>().byModel.filter((r) => r.feature === 'chat')).toHaveLength(2);
     await app.close();
   });
 

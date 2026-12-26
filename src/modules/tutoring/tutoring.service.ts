@@ -2,7 +2,8 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { LessonDiagram } from '../courses/diagrams.js';
 import type { Db } from '../../db/client.js';
-import { learningMessages, learningResults, learningSessions, learningVideoProgress } from '../../db/schema.js';
+import { learningMessages, learningResults, learningSessions, learningVideoProgress, lessonEvaluations } from '../../db/schema.js';
+import { currentRating, judgeAnswer, rateLesson, RATING_LABEL, ratingBasis, type Rating } from '../courses/evaluation.js';
 import { AppError } from '../../shared/http/errors.js';
 import type { AiService } from '../ai/ai.service.js';
 import type { CoursesService, LearningPart } from '../courses/courses.service.js';
@@ -49,14 +50,14 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   }
 
   /** Evaluation record for the current part; learners only (teacher previews never leave results). */
-  async function record(s: Session, ctx: Context, patch: { comprehension?: string; ifUnjudged?: boolean; attempts?: number; asks?: number; skipped?: boolean; answer?: string }) {
+  async function record(s: Session, ctx: Context, patch: { comprehension?: string; ifUnjudged?: boolean; attempts?: number; asks?: number; skipped?: boolean; answer?: string; correct?: boolean | null }) {
     const p = ctx.parts[s.partIndex];
     if (s.kind !== 'student' || !p) return;
     const t = learningResults;
     const answer = patch.answer?.slice(0, 1000);
     await db
       .insert(t)
-      .values({ sessionId: s.id, lessonId: s.lessonId, partIndex: s.partIndex, partTitle: p.title.slice(0, 200), comprehension: patch.comprehension ?? null, attempts: patch.attempts ?? 0, asks: patch.asks ?? 0, skipped: !!patch.skipped, answer: answer ?? null })
+      .values({ sessionId: s.id, lessonId: s.lessonId, partIndex: s.partIndex, partTitle: p.title.slice(0, 200), comprehension: patch.comprehension ?? null, attempts: patch.attempts ?? 0, asks: patch.asks ?? 0, skipped: !!patch.skipped, answer: answer ?? null, correct: patch.correct ?? null, answerAttempts: answer ? 1 : 0 })
       .onConflictDoUpdate({
         target: [t.sessionId, t.lessonId, t.partIndex],
         set: {
@@ -65,10 +66,69 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
           ...(patch.attempts !== undefined && { attempts: patch.attempts }),
           ...(patch.asks && { asks: sql`${t.asks} + ${patch.asks}` }),
           ...(patch.skipped && { skipped: true }),
-          ...(answer && { answer }),
+          ...(answer && { answer, answerAttempts: sql`${t.answerAttempts} + 1` }),
+          // The first judged answer is the one that counts.
+          ...(typeof patch.correct === 'boolean' && { correct: sql`coalesce(${t.correct}, ${patch.correct})` }),
           updatedAt: new Date(),
         },
       });
+  }
+
+  /**
+   * Refreshes the learner's evaluation of the session's current lesson from its stored results; `complete` (leaving
+   * the lesson) also rates it. Learners only. Returns the rating when completing.
+   */
+  async function evaluate(s: Session, ctx: Context, opts: { advanced?: boolean; complete?: boolean }): Promise<{ rating: Rating | null; correct: number; questions: number } | null> {
+    if (s.kind !== 'student') return null;
+    const asked = ctx.parts.flatMap((p, i) => (p.question ? [i] : []));
+    const questions = asked.length;
+    const judged = await db
+      .select({ partIndex: learningResults.partIndex, correct: learningResults.correct, comprehension: learningResults.comprehension, skipped: learningResults.skipped })
+      .from(learningResults)
+      .where(and(eq(learningResults.sessionId, s.id), eq(learningResults.lessonId, s.lessonId)));
+    // Done so far: answered, or passed (a passed question without an answer counts as wrong).
+    const done = opts.complete ? asked : asked.filter((i) => i < s.partIndex || judged.some((r) => r.partIndex === i && r.correct !== null));
+    const correct = done.filter((i) => judged.some((r) => r.partIndex === i && r.correct === true)).length;
+    const completedQuestions = done.length;
+    const explained = ctx.parts.flatMap((p, i) => (!p.question && (opts.complete || i < s.partIndex) ? [i] : []));
+    const understoodParts = explained.filter((i) => judged.some((r) => r.partIndex === i && !r.skipped && (r.comprehension === 'understood' || r.comprehension === 'self_reported'))).length;
+    const completedParts = explained.length;
+    // A lesson without questions is rated on how many of its parts were understood.
+    const rating = opts.complete ? (rateLesson(correct, questions) ?? rateLesson(understoodParts, completedParts)) : null;
+    const t = lessonEvaluations;
+    await db
+      .insert(t)
+      .values({ sessionId: s.id, lessonId: s.lessonId, questions, completedQuestions, completedParts, understoodParts, correct, advancedQuestions: opts.advanced ? 1 : 0, rating, completedAt: opts.complete ? new Date() : null })
+      .onConflictDoUpdate({
+        target: [t.sessionId, t.lessonId],
+        set: {
+          questions,
+          completedQuestions,
+          completedParts,
+          understoodParts,
+          correct,
+          ...(opts.advanced && { advancedQuestions: sql`${t.advancedQuestions} + 1` }),
+          ...(opts.complete && { rating, completedAt: new Date() }),
+          updatedAt: new Date(),
+        },
+      });
+    return { rating, correct, questions };
+  }
+
+  /** Closes the lesson the session is leaving: stores its rating and tells the learner. */
+  async function closeLesson(s: Session, ctx: Context) {
+    const e = await evaluate(s, ctx, { complete: true });
+    if (!e?.rating) return;
+    const lang = ctx.course.language;
+    const n = Math.max(0, ctx.outline.findIndex((o) => o.id === ctx.lesson.id)) + 1;
+    const title = ctx.lesson.title.replace(/[*_`]/g, '');
+    await addMessage(s, {
+      role: 'tutor',
+      text:
+        lang === 'ar'
+          ? `تقييمك في الدرس ${n} «${title}»: **${RATING_LABEL.ar[e.rating]}**${e.questions ? ` (${e.correct} من ${e.questions} إجابات صحيحة)` : ''}.`
+          : `Your evaluation for lesson ${n} "${title}": **${RATING_LABEL.en[e.rating]}**${e.questions ? ` (${e.correct} of ${e.questions} questions correct)` : ''}.`,
+    });
   }
 
   /** The current part's ready video and this session's progress on it. */
@@ -163,9 +223,11 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     }
     if (s.partIndex + 1 < ctx.parts.length) {
       const [next] = await db.update(learningSessions).set({ partIndex: s.partIndex + 1, attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
+      await evaluate(must(next), ctx, {}); // the passed part counts so far
       await present(must(next), ctx);
       return { s: must(next), ctx };
     }
+    await closeLesson(s, ctx);
     const at = ctx.outline.findIndex((o) => o.id === ctx.lesson.id);
     const following = ctx.outline.slice(at + 1).find((o) => o.partTitles.length);
     if (following) {
@@ -190,8 +252,15 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const prev = ctx.parts[s.partIndex - 1];
     const next = ctx.parts[s.partIndex + 1];
     const brief = (x: LearningPart) => `${neutralize(x.title, 200)}\n${neutralize(x.content, 900)}`;
+    const evals = s.kind === 'student' ? await db.select().from(lessonEvaluations).where(eq(lessonEvaluations.sessionId, s.id)) : [];
+    const graded = ctx.outline.flatMap((o, i) => {
+      const e = evals.find((x) => x.lessonId === o.id);
+      const r = e && currentRating(e);
+      return e && r ? [`lesson ${i + 1} "${neutralize(o.title, 120)}": ${e.completedAt ? r : `unfinished, ${r} so far`} (${ratingBasis(e)}${e.advancedQuestions ? ', asked advanced questions' : ''})`] : [];
+    });
     return [
       `<course language="${ctx.course.language}">${neutralize(ctx.course.title, 200)}</course>`,
+      ctx.course.grade ? `<course_grade>${neutralize(ctx.course.grade, 40)}</course_grade>` : '',
       languageVariety(ctx.course.accent),
       ctx.course.description ? `<course_description>${neutralize(ctx.course.description, 1000)}</course_description>` : '',
       ctx.audience,
@@ -229,6 +298,8 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="T${i + 1}">\n${t}\n</excerpt>`).join('\n')}\n</reference_documents>\n<source_mode>${ctx.sourceMode === 'references_only' ? 'references_only' : 'references_and_general'}</source_mode>`
         : '',
       `<learner_memory>\nunderstood: ${memory.understood.join('; ') || '-'}\nmisconceptions: ${memory.misconceptions.join('; ') || '-'}\npreferences: ${memory.preferences.join('; ') || '-'}\n</learner_memory>`,
+      // Earlier lessons' evaluations, so the tutor can build on strengths and revisit weak lessons.
+      graded.length ? `<lesson_evaluations>\n${graded.join('\n')}\n</lesson_evaluations>` : '',
       `<attempts>${s.attempts} of ${MAX_ATTEMPTS}</attempts>`,
       // ponytail: last N messages verbatim + memory notes stand in for a conversation summary; summarise older turns if prompts grow.
       `<conversation>\n${recent
@@ -432,7 +503,9 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .where(eq(learningSessions.id, s.id))
         .returning();
       let next = must(saved);
-      await record(next, ctx, { comprehension: out.comprehension, attempts: next.attempts, ...(part.question && input.action === 'message' && input.text ? { answer: input.text } : {}) });
+      const answered = part.question && input.action === 'message' && input.text ? input.text : null;
+      await record(next, ctx, { comprehension: out.comprehension, attempts: next.attempts, ...(answered && { answer: answered, correct: out.nextAction === 'reveal' ? false : judgeAnswer(part, answered, out.comprehension) }) });
+      if (answered || (out.advancedQuestion && input.action === 'message')) await evaluate(next, ctx, { advanced: out.advancedQuestion && input.action === 'message' });
       if (moveOn) ({ s: next, ctx } = await finishPart(owner, next, ctx));
       return view(owner, next, ctx);
     },

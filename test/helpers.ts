@@ -8,6 +8,7 @@ import { users } from '../src/db/schema.js';
 import { EMBEDDING_DIMS } from '../src/db/schema.js';
 import { VoiceRejectedError, type Embedder, type LlmEvent, type LlmProvider, type ImageGen, type LlmRequest, type ModelKey, type SpeechSynth } from '../src/modules/ai/llm.js';
 import { LESSON_REVIEW_SYSTEM_PROMPT, LESSON_STORYLINE_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
+import { TITLE_SYSTEM } from '../src/modules/chat/chat.routes.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { memoryBlobs, type BlobStore } from '../src/shared/r2.js';
 import { hashPassword } from '../src/modules/auth/password.js';
@@ -39,13 +40,16 @@ export function fakeProvider(
 ) {
   const calls: unknown[] = [];
   const pipelineCalls: LlmRequest[] = [];
-  const provider: LlmProvider & { calls: unknown[]; pipelineCalls: LlmRequest[] } = {
+  // Chat titles run beside the first reply; kept apart so `calls` stays the content requests tests look at.
+  const titleCalls: LlmRequest[] = [];
+  const provider: LlmProvider & { calls: unknown[]; pipelineCalls: LlmRequest[]; titleCalls: LlmRequest[] } = {
     key,
     displayName: key === 'gemini-flash' ? 'Gemini Flash 3.8' : 'GPT Sol',
     provider: key === 'gemini-flash' ? 'gemini' : 'openai',
     modelId: opts.ready === false ? '' : `${key}-test-id`,
     calls,
     pipelineCalls,
+    titleCalls,
     status: () => (opts.ready === false ? 'missing_credentials' : 'ready'),
     verify: async () => {},
     async *stream(req): AsyncIterable<LlmEvent> {
@@ -56,6 +60,9 @@ export function fakeProvider(
       } else if (req.system === LESSON_REVIEW_SYSTEM_PROMPT) {
         pipelineCalls.push(req);
         text = opts.review ?? '{"ok":true,"issues":[]}';
+      } else if (req.system === TITLE_SYSTEM) {
+        titleCalls.push(req);
+        text = '{"title":"Chat about [S1] and maths"}';
       } else {
         calls.push(req);
         text = typeof opts.reply === 'function' ? opts.reply(req) : (opts.reply ?? `hello from ${key}`);
@@ -177,3 +184,9 @@ export const sseEvents = (body: string) =>
       const data = /^data: (.*)$/m.exec(block)?.[1] ?? 'null';
       return { event, data: JSON.parse(data) as Record<string, unknown> };
     });
+
+/** Unwraps a value the test expects to exist (instead of `!`), failing loudly when it doesn't. */
+export function got<T>(value: T | null | undefined): T {
+  if (value == null) throw new Error('expected a value');
+  return value;
+}
