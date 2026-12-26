@@ -26,6 +26,25 @@ describe('auth', () => {
     await app.close();
   });
 
+  it('registers an organization account', async () => {
+    const app = await makeApp();
+    const res = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, role: 'organization' } });
+    expect(res.statusCode).toBe(201);
+    expect(res.json<{ user: { role: string } }>().user.role).toBe('organization');
+    await app.close();
+  });
+
+  it('stores a student\u2019s grade as free text, and no grade for other roles', async () => {
+    const app = await makeApp();
+    await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, role: 'student', username: 'kid', email: 'kid@example.test', grade: '  Grade 7 ' } });
+    await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, grade: 'Grade 7' } });
+    const grade = async (u: string) => (await db.select({ g: users.grade }).from(users).where(eq(users.username, u)))[0]?.g;
+    expect(await grade('kid')).toBe('Grade 7');
+    expect(await grade('nour')).toBe('');
+    expect((await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, role: 'student', username: 'kid2', email: 'k2@example.test', grade: 'x'.repeat(41) } })).statusCode).toBe(400);
+    await app.close();
+  });
+
   it('never allows self-registration as admin', async () => {
     const app = await makeApp();
     const res = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, role: 'admin' } });

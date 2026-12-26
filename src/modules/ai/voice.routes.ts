@@ -4,7 +4,7 @@ import { requireUser } from '../../shared/http/access.js';
 import type { createAiService } from './ai.service.js';
 
 // Teachers only: the provider requires an adult speaker, and students (minors) never record a voice.
-const teacher = { access: { roles: ['teacher'] as const } };
+const teacher = { access: { roles: ['teacher', 'admin', 'organization'] as const } };
 const tags = ['voice'];
 const MAX_B64 = 4 * 1024 * 1024; // ≈3 MiB of audio: 30 s of 48 kHz mono 16-bit fits
 const b64 = z.string().max(MAX_B64).regex(/^[A-Za-z0-9+/]+={0,2}$/);

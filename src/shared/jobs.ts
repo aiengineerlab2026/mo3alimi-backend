@@ -10,7 +10,7 @@ export interface JobQueue {
 }
 
 export function pgBossJobs(connectionString: string, log: { error: (o: object, m: string) => void }): JobQueue {
-  const boss = new PgBoss({ connectionString, schema: 'pgboss' });
+  const boss = new PgBoss({ connectionString, schema: 'pgboss', max: 3 }); // see the pool note in db/client.ts
   boss.on('error', (err) => {
     log.error({ err }, 'pg-boss error');
   });

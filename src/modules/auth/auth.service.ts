@@ -33,17 +33,18 @@ export function createAuthService(db: Db, env: Env, log: { warn: (o: object, m: 
 
   return {
     async register(input: {
-      role: 'teacher' | 'student';
+      role: 'teacher' | 'student' | 'organization';
       username: string;
       email: string;
       displayName: string;
       password: string;
       locale: string;
+      grade?: string;
     }, ip?: string) {
       const passwordHash = await hashPassword(input.password);
       const [user] = await db
         .insert(users)
-        .values({ ...input, passwordHash })
+        .values({ role: input.role, username: input.username, email: input.email, displayName: input.displayName, locale: input.locale, grade: input.role === 'student' ? (input.grade ?? '') : '', passwordHash })
         .onConflictDoNothing()
         .returning();
       // Same message for username or email taken; don't reveal which.

@@ -49,9 +49,9 @@ describe('part visuals', () => {
     const pdf = await upload('book.pdf', makePdf(['Page one', 'Page two']));
     const docx = await upload('notes.docx', makeDocx([{ text: 'Notes' }]));
     const extra = await upload('unused.png', Buffer.concat([PNG, Buffer.from('2')]));
-    const section = (
+    const lesson = (
       await app.inject({
-        method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t,
+        method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t,
         payload: { targetAudience: 'Grade 9', references: [
           { documentId: img.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true },
           { documentId: pdf.id, fromUnit: 1, toUnit: 2, showDuringExplanation: true },
@@ -60,14 +60,14 @@ describe('part visuals', () => {
         ] },
       })
     ).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
 
     const prompt = (provider.calls.at(-1) as LlmRequest).messages[0]?.content ?? '';
     expect(prompt.match(/visual="true"/g)).toHaveLength(4); // image, 2 pdf pages, extra image; never the docx
     expect(prompt).toMatch(/<excerpt id="R4" source="notes\.docx[^"]*">/);
 
-    const detail = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    const detail = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(detail.draft?.parts.map((p) => p.visuals)).toEqual([
       [{ documentId: img.id, unit: 1, kind: 'png', caption: 'The force diagram', fileName: 'diagram.png' }],
       [{ documentId: pdf.id, unit: 2, kind: 'pdf', caption: 'Page 2', fileName: 'book.pdf' }],
@@ -77,10 +77,10 @@ describe('part visuals', () => {
     expect(detail.draft?.unusedVisuals).toEqual(['unused.png']);
 
     // accepted parts keep them; unchecking "show" hides them without regenerating
-    const saved = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t })).json<Detail>();
+    const saved = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t })).json<Detail>();
     expect(saved.parts[0]?.visuals).toHaveLength(1);
-    await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/references`, headers: t, payload: { references: [{ documentId: img.id, fromUnit: 1, toUnit: 1 }, { documentId: pdf.id, fromUnit: 1, toUnit: 2, showDuringExplanation: true }] } });
-    const after = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/references`, headers: t, payload: { references: [{ documentId: img.id, fromUnit: 1, toUnit: 1 }, { documentId: pdf.id, fromUnit: 1, toUnit: 2, showDuringExplanation: true }] } });
+    const after = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(after.parts.map((p) => p.visuals.length)).toEqual([0, 1, 0, 0]);
   });
 
@@ -90,13 +90,13 @@ describe('part visuals', () => {
     const pdf = await upload('book.pdf', makePdf(['one', 'two', 'three']));
     const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     const foreign = await upload('foreign.png', PNG, t, other.id);
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: pdf.id, fromUnit: 1, toUnit: 2, showDuringExplanation: true }] } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: pdf.id, fromUnit: 1, toUnit: 2, showDuringExplanation: true }] } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
-    const draft = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<{ draft: { parts: Record<string, unknown>[] } & Record<string, unknown> }>().draft;
+    const draft = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<{ draft: { parts: Record<string, unknown>[] } & Record<string, unknown> }>().draft;
     const v = (documentId: string, unit: number, kind = 'pdf') => ({ documentId, unit, kind, caption: 'x' });
     const parts = draft.parts.map((p, i) => ({ ...p, visuals: i === 0 ? [v(pdf.id, 3), v(foreign.id, 1, 'png'), v(pdf.id, 2), v(pdf.id, 1)] : [] }));
-    const res = (await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/draft`, headers: t, payload: { ...draft, parts } })).json<Detail>();
+    const res = (await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/draft`, headers: t, payload: { ...draft, parts } })).json<Detail>();
     expect(res.draft?.parts[0]?.visuals).toEqual([{ ...v(pdf.id, 2), fileName: 'book.pdf' }]);
   });
 

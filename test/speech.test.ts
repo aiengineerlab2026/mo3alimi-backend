@@ -10,40 +10,30 @@ async function setup(speech = fakeSpeech(), env: Record<string, string> = {}) {
   await createUser('teacher', 'teacher1');
   const t = await login(app, 'teacher1');
   const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'فيزياء', language: 'ar', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-  const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
-  const say = (text: string, headers: Record<string, string> = t, id = section.id) => app.inject({ method: 'POST', url: `/api/v1/sections/${id}/speech`, headers, payload: { text } });
-  return { app, speech, t, course, section, say };
+  const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+  const say = (text: string, headers: Record<string, string> = t, id = lesson.id) => app.inject({ method: 'POST', url: `/api/v1/lessons/${id}/speech`, headers, payload: { text } });
+  return { app, speech, t, course, lesson, say };
 }
 
 describe('narration speech', () => {
-  it('returns WAV audio and caches it per course: the same text is synthesised once', async () => {
+  it('returns WAV audio for on-demand text (tutor replies) without storing it', async () => {
     const { speech, say } = await setup();
     const first = await say('هل لاحظت أن جسمك يندفع للأمام؟');
     expect(first.statusCode).toBe(200);
     expect(first.headers['content-type']).toBe('audio/wav');
     expect(first.rawPayload.subarray(0, 4).toString()).toBe('RIFF');
-    const again = await say('هل لاحظت أن جسمك يندفع للأمام؟');
-    expect(again.rawPayload.equals(first.rawPayload)).toBe(true);
-    expect(speech.calls).toHaveLength(1);
-    const usage = await db.select().from(aiUsage);
-    expect(usage).toMatchObject([{ feature: 'narration', modelKey: 'fake-tts', outputTokens: 50, status: 'ok' }]);
-  });
-
-  it('never shares cached audio across courses', async () => {
-    const { app, speech, t, say } = await setup();
-    await say('نص واحد');
-    const other = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Other', language: 'ar', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-    const s2 = (await app.inject({ method: 'POST', url: `/api/v1/courses/${other.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'x' } })).json<{ id: string }>();
-    expect((await say('نص واحد', t, s2.id)).statusCode).toBe(200);
+    await say('هل لاحظت أن جسمك يندفع للأمام؟');
     expect(speech.calls).toHaveLength(2);
-    expect(await db.select({ c: ttsAudio.courseId }).from(ttsAudio)).toHaveLength(2);
+    expect(await db.select().from(ttsAudio)).toEqual([]);
+    const usage = await db.select().from(aiUsage);
+    expect(usage[0]).toMatchObject({ feature: 'narration', modelKey: 'fake-tts', outputTokens: 50, status: 'ok' });
   });
 
-  it('401 without a session, 403 for students, 404 for another teacher’s section (no synthesis)', async () => {
+  it('401 without a session, 404 for a non-member student or another teacher’s lesson (no synthesis)', async () => {
     const { app, speech, say } = await setup();
     expect((await say('x', {})).statusCode).toBe(401);
     await createUser('student', 'student1');
-    expect((await say('x', await login(app, 'student1'))).statusCode).toBe(403);
+    expect((await say('x', await login(app, 'student1'))).statusCode).toBe(404);
     await createUser('teacher', 'teacher2');
     const res = await say('x', await login(app, 'teacher2'));
     expect(res.statusCode).toBe(404);

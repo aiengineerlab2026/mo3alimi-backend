@@ -15,5 +15,5 @@ export function countsAsAsk(
 
 export const ASK_CAP = {
   ar: 'وصلت إلى حد الأسئلة المسموح بها في هذا القسم. استخدم «فهمت» أو «اشرح مرة أخرى» أو «تخطَّ» للمتابعة.',
-  en: "You've asked all the questions allowed for this section. Use I understand, Explain again, or Skip to continue.",
+  en: "You've asked all the questions allowed for this lesson. Use I understand, Explain again, or Skip to continue.",
 } as const;

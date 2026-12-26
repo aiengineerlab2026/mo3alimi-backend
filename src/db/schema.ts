@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   customType,
   primaryKey,
@@ -22,7 +23,7 @@ import {
  * while the backend's owner role is unaffected.
  */
 export const app = pgSchema('app');
-export const roleEnum = app.enum('role', ['admin', 'teacher', 'student']);
+export const roleEnum = app.enum('role', ['admin', 'teacher', 'student', 'organization']);
 
 const id = () => uuid('id').primaryKey().defaultRandom();
 const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow();
@@ -42,6 +43,11 @@ export const users = app
     // Dev-seeded accounts (admin/admin) are refused at login outside NODE_ENV=development.
     devSeed: boolean('dev_seed').notNull().default(false),
     locale: text('locale').notNull().default('ar'),
+    // Public profile (shown to signed-in users): a short headline and an about text.
+    headline: text('headline').notNull().default(''),
+    bio: text('bio').notNull().default(''),
+    // A student's school grade as they typed it at sign-up (free text for now); empty for other roles.
+    grade: text('grade').notNull().default(''),
     createdAt: createdAt(),
     lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
   },
@@ -194,19 +200,26 @@ export const courses = app
       narrationVoice: text('narration_voice').notNull().default('auto'),
       // TTS locale for the course language ('' = the language's default, e.g. ar-XA Modern Standard Arabic).
       narrationAccent: text('narration_accent').notNull().default(''),
-      // Audience and teaching settings (AudienceSettings); sections inherit them. {} on courses created before them.
+      // Audience and teaching settings (AudienceSettings); lessons inherit them. {} on courses created before them.
       audience: jsonb('audience').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       status: text('status').notNull().default('draft'), // draft | published
+      // public: listed in Explore and anyone signed in may join; private: invited users only. Admin public courses
+      // are also templates teachers may duplicate.
+      visibility: text('visibility').$type<'private' | 'public'>().notNull().default('private'), // private | public
+      // Listed on the owner's profile page.
+      profileVisible: boolean('profile_visible').notNull().default(false),
+      // The admin course this one was duplicated from (null when original or the source was deleted).
+      sourceCourseId: uuid('source_course_id').references((): AnyPgColumn => courses.id, { onDelete: 'set null' }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('courses_owner_created_idx').on(t.ownerId, t.createdAt)],
+    (t) => [index('courses_owner_created_idx').on(t.ownerId, t.createdAt), index('courses_visibility_created_idx').on(t.visibility, t.createdAt), index('courses_source_idx').on(t.sourceCourseId)],
   )
   .enableRLS();
 
-export const courseSections = app
+export const courseLessons = app
   .table(
-    'course_sections',
+    'course_lessons',
     {
       id: id(),
       courseId: uuid('course_id')
@@ -215,7 +228,7 @@ export const courseSections = app
       position: integer('position').notNull(),
       title: text('title').notNull().default(''),
       targetAudience: text('target_audience').notNull().default(''), // '' inherits the course audience
-      // Section-level AudienceOverride: absent keys inherit the course settings.
+      // Lesson-level AudienceOverride: absent keys inherit the course settings.
       audienceOverride: jsonb('audience_override').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
       description: text('description').notNull().default(''),
       sourceMode: text('source_mode').notNull().default('general'), // reference_only | general
@@ -240,20 +253,20 @@ export const courseSections = app
       // Optional teacher-authored flowchart (text with ->) and teaching story, used when generating parts.
       teacherFlow: text('teacher_flow').notNull().default(''),
       teacherStory: text('teacher_story').notNull().default(''),
-      // Extra AI questions a learner may ask in this section (not counting CHECK / scored answers).
+      // Extra AI questions a learner may ask in this lesson (not counting CHECK / scored answers).
       askLimit: integer('ask_limit').notNull().default(20),
       narrationVoice: text('narration_voice'), // null = the course's voice
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('course_sections_course_position_idx').on(t.courseId, t.position)],
+    (t) => [index('course_lessons_course_position_idx').on(t.courseId, t.position)],
   )
   .enableRLS();
 
 export interface PartVisual {
   documentId: string;
-  unit: number; // 1-based page / slide / section; 1 for images
+  unit: number; // 1-based page / slide / lesson; 1 for images
   kind: 'pdf' | 'docx' | 'pptx' | 'txt' | 'png' | 'jpeg' | 'webp';
   caption: string;
 }
@@ -264,7 +277,7 @@ export interface PartOption {
 }
 
 /**
- * One interactive step of a section. Student-visible fields and private grading fields
+ * One interactive step of a lesson. Student-visible fields and private grading fields
  * (expected_answer, correct_option_id, rubric) live in separate columns so student-facing
  * response schemas can never include the private ones by accident.
  */
@@ -273,12 +286,12 @@ export const teachingParts = app
     'teaching_parts',
     {
       id: id(),
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       position: integer('position').notNull(),
       // Stable identity across drafts, reordering and regeneration (row ids change when a draft is saved).
-      // Unique within the section; part videos attach to it.
+      // Unique within the lesson; part videos attach to it.
       partKey: text('part_key').notNull().default(sql`gen_random_uuid()::text`),
       type: text('type').notNull(),
       title: text('title').notNull().default(''),
@@ -296,11 +309,11 @@ export const teachingParts = app
       allowSkip: boolean('allow_skip').notNull().default(true),
       // The student answers with a file (max 1 MB each); enforced when student answers land.
       attachmentRequired: boolean('attachment_required').notNull().default(false),
-      // Reference pages/images shown on screen while this part is narrated (validated against the section's references).
+      // Reference pages/images shown on screen while this part is narrated (validated against the lesson's references).
       visuals: jsonb('visuals').$type<PartVisual[]>().notNull().default(sql`'[]'::jsonb`),
       // 1-based indexes of earlier questions whose answers the tutor adapts this part to at lesson time.
       usesAnswers: jsonb('uses_answers').$type<number[]>().notNull().default(sql`'[]'::jsonb`),
-      // Which shared section diagram (and nodes/edges) this part narrates; null when it has none.
+      // Which shared lesson diagram (and nodes/edges) this part narrates; null when it has none.
       diagramFocus: jsonb('diagram_focus').$type<Record<string, unknown> | null>(),
       // What students see when the part has both: 'diagram' or 'visual' (its reference image/page); null = automatic.
       material: text('material').$type<'diagram' | 'visual'>(),
@@ -313,7 +326,7 @@ export const teachingParts = app
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('teaching_parts_section_position_idx').on(t.sectionId, t.position)],
+    (t) => [index('teaching_parts_lesson_position_idx').on(t.lessonId, t.position)],
   )
   .enableRLS();
 
@@ -323,7 +336,7 @@ export const jobs = app
     'jobs',
     {
       id: id(),
-      kind: text('kind').notNull(), // section.generate | …
+      kind: text('kind').notNull(), // lesson.generate | …
       ownerId: uuid('owner_id')
         .notNull()
         .references(() => users.id, { onDelete: 'cascade' }),
@@ -356,7 +369,7 @@ const vector = customType<{ data: number[]; driverData: string }>({
 /**
  * A teacher's reference file for one course. The raw upload is kept only until extraction
  * (`content` is cleared afterwards); what remains is the extracted text per unit
- * (PDF page, PPTX slide, DOCX heading section, TXT paragraph section).
+ * (PDF page, PPTX slide, DOCX heading lesson, TXT paragraph lesson).
  */
 export const courseDocuments = app
   .table(
@@ -405,7 +418,7 @@ export const courseImages = app
   )
   .enableRLS();
 
-/** Embedded chunks. Rows exist only for units inside some section's selected range. */
+/** Embedded chunks. Rows exist only for units inside some lesson's selected range. */
 export const documentChunks = app
   .table(
     'document_chunks',
@@ -417,7 +430,7 @@ export const documentChunks = app
       documentId: uuid('document_id')
         .notNull()
         .references(() => courseDocuments.id, { onDelete: 'cascade' }),
-      unit: integer('unit').notNull(), // 1-based page / slide / section
+      unit: integer('unit').notNull(), // 1-based page / slide / lesson
       chunkIndex: integer('chunk_index').notNull(),
       content: text('content').notNull(),
       embeddingModel: text('embedding_model').notNull(),
@@ -431,28 +444,28 @@ export const documentChunks = app
   )
   .enableRLS();
 
-/** Which documents (and which unit range of each) a section is built from. */
-export const sectionReferences = app
+/** Which documents (and which unit range of each) a lesson is built from. */
+export const lessonReferences = app
   .table(
-    'section_references',
+    'lesson_references',
     {
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       documentId: uuid('document_id')
         .notNull()
         .references(() => courseDocuments.id, { onDelete: 'cascade' }),
       fromUnit: integer('from_unit').notNull(),
       toUnit: integer('to_unit').notNull(),
-      // Per section: shown to students while the related narration plays. Off = AI knowledge only.
+      // Per lesson: shown to students while the related narration plays. Off = AI knowledge only.
       showDuringExplanation: boolean('show_during_explanation').notNull().default(false),
       createdAt: createdAt(),
     },
-    (t) => [primaryKey({ columns: [t.sectionId, t.documentId] }), index('section_references_document_idx').on(t.documentId)],
+    (t) => [primaryKey({ columns: [t.lessonId, t.documentId] }), index('lesson_references_document_idx').on(t.documentId)],
   )
   .enableRLS();
 
-/** A section's assessment. Created by the teacher (manually, or by AI on explicit request); always a draft until published. */
+/** A lesson's assessment. Created by the teacher (manually, or by AI on explicit request); always a draft until published. */
 export const assessments = app
   .table(
     'assessments',
@@ -461,9 +474,9 @@ export const assessments = app
       courseId: uuid('course_id')
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       title: text('title').notNull(),
       instructions: text('instructions').notNull().default(''),
       source: text('source').notNull(), // manual | ai
@@ -474,7 +487,7 @@ export const assessments = app
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('assessments_section_idx').on(t.sectionId, t.createdAt), index('assessments_course_idx').on(t.courseId)],
+    (t) => [index('assessments_lesson_idx').on(t.lessonId, t.createdAt), index('assessments_course_idx').on(t.courseId)],
   )
   .enableRLS();
 
@@ -546,11 +559,15 @@ export const ttsAudio = app
       courseId: uuid('course_id')
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
+      // Clips made for a lesson are removed with it and replaced when it is regenerated.
+      lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'cascade' }),
       modelId: text('model_id').notNull(),
-      audio: bytea('audio').notNull(),
+      // In the database when no object storage is configured; otherwise in R2 under storageKey.
+      audio: bytea('audio'),
+      storageKey: text('storage_key'),
       createdAt: createdAt(),
     },
-    (t) => [index('tts_audio_course_idx').on(t.courseId)],
+    (t) => [index('tts_audio_course_idx').on(t.courseId), index('tts_audio_lesson_idx').on(t.lessonId)],
   )
   .enableRLS();
 
@@ -571,17 +588,17 @@ export const learningSessions = app
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
       kind: text('kind').notNull(), // preview | student
-      // preview only: 'draft' plays the section's draft under review; otherwise saved parts.
+      // preview only: 'draft' plays the lesson's draft under review; otherwise saved parts.
       source: text('source').notNull().default('saved'), // draft | saved
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       partIndex: integer('part_index').notNull().default(0),
       // Single-part preview: the session ends after this part instead of continuing.
       onlyPart: integer('only_part'),
       // Re-explanations of the current part; bounded so the tutor cannot loop forever.
       attempts: integer('attempts').notNull().default(0),
-      // Extra AI questions used in this section; askLimit is snapshotted from the section at start / advance.
+      // Extra AI questions used in this lesson; askLimit is snapshotted from the lesson at start / advance.
       asks: integer('asks').notNull().default(0),
       askLimit: integer('ask_limit').notNull().default(20),
       // LearnerMemory: understood concepts, misconceptions, preferences, answers.
@@ -594,7 +611,12 @@ export const learningSessions = app
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('learning_sessions_user_course_idx').on(t.userId, t.courseId, t.kind, t.updatedAt), index('learning_sessions_section_idx').on(t.sectionId)],
+    (t) => [
+      index('learning_sessions_user_course_idx').on(t.userId, t.courseId, t.kind, t.updatedAt),
+      index('learning_sessions_lesson_idx').on(t.lessonId),
+      // One journey per member and course: concurrent "learn" calls must not fork their progress.
+      uniqueIndex('learning_sessions_student_uq').on(t.userId, t.courseId).where(sql`${t.kind} = 'student'`),
+    ],
   )
   .enableRLS();
 
@@ -609,7 +631,7 @@ export const learningMessages = app
       role: text('role').notNull(), // tutor | learner
       text: text('text').notNull(),
       narration: text('narration').notNull().default(''),
-      sectionId: uuid('section_id').notNull(),
+      lessonId: uuid('lesson_id').notNull(),
       partIndex: integer('part_index').notNull(),
       // tutor only: diagram focus/visual highlights to sync with this message.
       highlights: jsonb('highlights').$type<Record<string, unknown> | null>(),
@@ -634,9 +656,9 @@ export const partVideos = app
       courseId: uuid('course_id')
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       partKey: text('part_key').notNull(),
       storageKey: text('storage_key').notNull(),
       // Resumable upload handle while uploading (driver-specific); null once ready.
@@ -653,7 +675,7 @@ export const partVideos = app
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [index('part_videos_section_part_idx').on(t.sectionId, t.partKey, t.status), index('part_videos_course_idx').on(t.courseId)],
+    (t) => [index('part_videos_lesson_part_idx').on(t.lessonId, t.partKey, t.status), index('part_videos_course_idx').on(t.courseId)],
   )
   .enableRLS();
 
@@ -678,7 +700,7 @@ export const learningVideoProgress = app
   )
   .enableRLS();
 
-/** The caller's private notes on a section (clips of parts and material). Never shared across users. */
+/** The caller's private notes on a lesson (clips of parts and material). Never shared across users. */
 export const lessonNotes = app
   .table(
     'lesson_notes',
@@ -687,14 +709,332 @@ export const lessonNotes = app
       userId: uuid('user_id')
         .notNull()
         .references(() => users.id, { onDelete: 'cascade' }),
-      sectionId: uuid('section_id')
+      lessonId: uuid('lesson_id')
         .notNull()
-        .references(() => courseSections.id, { onDelete: 'cascade' }),
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
       text: text('text').notNull().default(''),
       items: jsonb('items').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
-    (t) => [uniqueIndex('lesson_notes_user_section_uq').on(t.userId, t.sectionId)],
+    (t) => [uniqueIndex('lesson_notes_user_lesson_uq').on(t.userId, t.lessonId)],
+  )
+  .enableRLS();
+
+/** A user who joined a course (public join or accepted invite). Their progress lives in a kind=student learning session. */
+export const courseMembers = app
+  .table(
+    'course_members',
+    {
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      // Listed on the member's profile page.
+      profileVisible: boolean('profile_visible').notNull().default(false),
+      // Set when the membership comes from a class the course is assigned to (null = joined or invited directly).
+      classId: uuid('class_id').references((): AnyPgColumn => classes.id, { onDelete: 'cascade' }),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.courseId, t.userId] }), index('course_members_user_idx').on(t.userId, t.createdAt), index('course_members_class_idx').on(t.classId)],
+  )
+  .enableRLS();
+
+/** A pending invitation to a course; accepting it makes the user a member and removes the row. */
+export const courseInvites = app
+  .table(
+    'course_invites',
+    {
+      id: id(),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      invitedBy: uuid('invited_by').references(() => users.id, { onDelete: 'set null' }),
+      createdAt: createdAt(),
+    },
+    (t) => [uniqueIndex('course_invites_course_user_uq').on(t.courseId, t.userId), index('course_invites_user_idx').on(t.userId)],
+  )
+  .enableRLS();
+
+/**
+ * Evaluation record of one part in a learner's (kind=student) session: what they answered, how the tutor judged it,
+ * attempts, questions asked and skips. Never written for teacher previews. Read by the course owner's assistant.
+ */
+export const learningResults = app
+  .table(
+    'learning_results',
+    {
+      sessionId: uuid('session_id')
+        .notNull()
+        .references(() => learningSessions.id, { onDelete: 'cascade' }),
+      lessonId: uuid('lesson_id')
+        .notNull()
+        .references(() => courseLessons.id, { onDelete: 'cascade' }),
+      partIndex: integer('part_index').notNull(),
+      partTitle: text('part_title').notNull().default(''),
+      // understood | partial | not_understood | self_reported (pressed "understood") | skipped
+      comprehension: text('comprehension'),
+      attempts: integer('attempts').notNull().default(0),
+      asks: integer('asks').notNull().default(0),
+      skipped: boolean('skipped').notNull().default(false),
+      // The learner's latest answer to the part's question (clipped).
+      answer: text('answer'),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [primaryKey({ columns: [t.sessionId, t.lessonId, t.partIndex] }), index('learning_results_lesson_idx').on(t.lessonId)],
+  )
+  .enableRLS();
+
+/* ───────────── Exercises (teacher → selected learners) ───────────── */
+
+/** A practice exercise a teacher builds with AI for some learners of one course. A draft until assigned. */
+export const exercises = app
+  .table(
+    'exercises',
+    {
+      id: id(),
+      ownerId: uuid('owner_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      title: text('title').notNull().default(''),
+      description: text('description').notNull(),
+      focus: text('focus').notNull().default(''),
+      // The teacher's latest change request in the chat (applied at the next generation).
+      revision: text('revision').notNull().default(''),
+      // Chosen learners; re-checked against course membership when assigned.
+      recipients: jsonb('recipients').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+      status: text('status').notNull().default('generating'), // generating | draft | assigned | failed
+      lastError: text('last_error'),
+      assignedAt: timestamp('assigned_at', { withTimezone: true }),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [index('exercises_owner_idx').on(t.ownerId, t.createdAt), index('exercises_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
+/** Exercise question. Answer key and rubric are private columns, never serialized to learners before they answer. */
+export const exerciseQuestions = app
+  .table(
+    'exercise_questions',
+    {
+      id: id(),
+      exerciseId: uuid('exercise_id')
+        .notNull()
+        .references(() => exercises.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      type: text('type').notNull(), // multiple_choice | true_false | short_answer | essay
+      prompt: text('prompt').notNull(),
+      options: jsonb('options').$type<PartOption[]>(),
+      correctOptionId: text('correct_option_id'),
+      expectedAnswer: text('expected_answer'),
+      rubric: text('rubric'),
+    },
+    (t) => [uniqueIndex('exercise_questions_position_uq').on(t.exerciseId, t.position)],
+  )
+  .enableRLS();
+
+/** One learner's run through an exercise: where they are (resume point) and their score. */
+export const exerciseAssignments = app
+  .table(
+    'exercise_assignments',
+    {
+      id: id(),
+      exerciseId: uuid('exercise_id')
+        .notNull()
+        .references(() => exercises.id, { onDelete: 'cascade' }),
+      studentId: uuid('student_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      status: text('status').notNull().default('assigned'), // assigned | in_progress | completed
+      currentIndex: integer('current_index').notNull().default(0),
+      score: real('score'), // 0..1 average, set when completed
+      startedAt: timestamp('started_at', { withTimezone: true }),
+      completedAt: timestamp('completed_at', { withTimezone: true }),
+      createdAt: createdAt(),
+      updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [uniqueIndex('exercise_assignments_uq').on(t.exerciseId, t.studentId), index('exercise_assignments_student_idx').on(t.studentId, t.createdAt)],
+  )
+  .enableRLS();
+
+/** A learner's answer to one question, with the (deterministic or AI, provisional) judgement and feedback. */
+export const exerciseAnswers = app
+  .table(
+    'exercise_answers',
+    {
+      assignmentId: uuid('assignment_id')
+        .notNull()
+        .references(() => exerciseAssignments.id, { onDelete: 'cascade' }),
+      position: integer('position').notNull(),
+      answer: text('answer'), // free text, or the chosen option id
+      skipped: boolean('skipped').notNull().default(false),
+      score: real('score').notNull().default(0), // 0..1
+      feedback: text('feedback').notNull().default(''),
+      aiJudged: boolean('ai_judged').notNull().default(false),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.assignmentId, t.position] })],
+  )
+  .enableRLS();
+
+/* ───────────── Notifications and one-to-one messages ───────────── */
+
+/** In-app notification. `kind` picks the wording on the client; `text` is the one variable (a title or a name). */
+export const notifications = app
+  .table(
+    'notifications',
+    {
+      id: id(),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      kind: text('kind').notNull(), // exercise_assigned | course_invite | message | organization_invite | course_assigned | class_invite
+      targetId: uuid('target_id').notNull(),
+      text: text('text').notNull().default(''),
+      readAt: timestamp('read_at', { withTimezone: true }),
+      createdAt: createdAt(),
+    },
+    (t) => [index('notifications_user_idx').on(t.userId, t.createdAt)],
+  )
+  .enableRLS();
+
+/** A one-to-one conversation between a course owner and a learner of one of their courses. */
+export const directThreads = app
+  .table(
+    'direct_threads',
+    {
+      id: id(),
+      teacherId: uuid('teacher_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      studentId: uuid('student_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      teacherReadAt: timestamp('teacher_read_at', { withTimezone: true }),
+      studentReadAt: timestamp('student_read_at', { withTimezone: true }),
+      lastMessageAt: timestamp('last_message_at', { withTimezone: true }).notNull().defaultNow(),
+      createdAt: createdAt(),
+    },
+    (t) => [uniqueIndex('direct_threads_pair_uq').on(t.teacherId, t.studentId), index('direct_threads_student_idx').on(t.studentId)],
+  )
+  .enableRLS();
+
+export const directMessages = app
+  .table(
+    'direct_messages',
+    {
+      id: id(),
+      threadId: uuid('thread_id')
+        .notNull()
+        .references(() => directThreads.id, { onDelete: 'cascade' }),
+      senderId: uuid('sender_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      body: text('body').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [index('direct_messages_thread_idx').on(t.threadId, t.createdAt), index('direct_messages_sender_idx').on(t.senderId)],
+  )
+  .enableRLS();
+
+/**
+ * Teachers linked to an organization account. An organization links an existing teacher by request (`pending` until the teacher
+ * accepts) or creates the teacher's account itself (`active` at once).
+ */
+export const organizationTeachers = app
+  .table(
+    'organization_teachers',
+    {
+      organizationId: uuid('organization_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      teacherId: uuid('teacher_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      status: text('status').$type<'pending' | 'active'>().notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.organizationId, t.teacherId] }), index('organization_teachers_teacher_idx').on(t.teacherId)],
+  )
+  .enableRLS();
+
+/**
+ * Teachers an organization assigned to one of its courses. `teacher`: teaches it (learners, invites, exercises, messages);
+ * `editor`: may also change its settings and content. Only active linked teachers of the owning organization get a row.
+ */
+export const courseStaff = app
+  .table(
+    'course_staff',
+    {
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      userId: uuid('user_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      role: text('role').$type<'teacher' | 'editor'>().notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.courseId, t.userId] }), index('course_staff_user_idx').on(t.userId)],
+  )
+  .enableRLS();
+
+/** An organization's class of students. Courses assigned to a class are open to its active students. */
+export const classes = app
+  .table(
+    'classes',
+    {
+      id: id(),
+      organizationId: uuid('organization_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      name: text('name').notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [uniqueIndex('classes_organization_name_uq').on(t.organizationId, t.name)],
+  )
+  .enableRLS();
+
+/** A student in a class: `pending` until the student accepts the request, `active` when the organization created the account. */
+export const classStudents = app
+  .table(
+    'class_students',
+    {
+      classId: uuid('class_id')
+        .notNull()
+        .references(() => classes.id, { onDelete: 'cascade' }),
+      studentId: uuid('student_id')
+        .notNull()
+        .references(() => users.id, { onDelete: 'cascade' }),
+      status: text('status').$type<'pending' | 'active'>().notNull(),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.classId, t.studentId] }), index('class_students_student_idx').on(t.studentId)],
+  )
+  .enableRLS();
+
+/** An organization course assigned to a class: every active student of the class becomes a member (course_members.class_id). */
+export const classCourses = app
+  .table(
+    'class_courses',
+    {
+      classId: uuid('class_id')
+        .notNull()
+        .references(() => classes.id, { onDelete: 'cascade' }),
+      courseId: uuid('course_id')
+        .notNull()
+        .references(() => courses.id, { onDelete: 'cascade' }),
+      createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.classId, t.courseId] }), index('class_courses_course_idx').on(t.courseId)],
   )
   .enableRLS();

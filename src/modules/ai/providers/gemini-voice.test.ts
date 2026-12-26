@@ -14,6 +14,7 @@ describe('gemini cloned voices', () => {
   it('takes the last audio part of the model output', () => {
     const body = { steps: [{ type: 'user_input', content: [{ type: 'audio', data: 'in' }] }, { type: 'model_output', content: [{ type: 'text', text: 'x' }, { type: 'audio', data: 'AAA' }, { type: 'audio', data: 'BBB' }] }] };
     expect(interactionAudio(body)).toBe('BBB');
+    expect(interactionAudio({ output_audio: { data: 'SDK' } })).toBe('SDK');
     expect(interactionAudio({})).toBeNull();
   });
 

@@ -1,9 +1,13 @@
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { auditLogs, voiceProfiles } from '../src/db/schema.js';
+import { auditLogs, courseMembers, courseStaff, teachingParts, ttsAudio, users, voiceProfiles } from '../src/db/schema.js';
+import { partClips } from '../src/modules/courses/speech-script.js';
 import { wavFromPcm } from '../src/modules/ai/providers/gemini.js';
 import { wavInfo } from '../src/modules/ai/wav.js';
+import { LlmError } from '../src/modules/ai/llm.js';
 import { inlineJobs } from '../src/shared/jobs.js';
+import { memoryBlobs } from '../src/shared/r2.js';
+import { must } from '../src/shared/http/errors.js';
 import { createUser, db, fakeEmbedder, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
 
 resetDbBeforeEach();
@@ -65,13 +69,99 @@ describe('teacher voice cloning', () => {
     expect(JSON.stringify(log?.metadata)).not.toMatch(/[A-Za-z0-9+/]{200}/);
 
     const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
-    expect((await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/speech`, headers: t, payload: { text: 'Inertia keeps you moving.' } })).statusCode).toBe(200);
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+    expect((await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Inertia keeps you moving.' } })).statusCode).toBe(200);
     expect(speech.calls).toEqual(['voice_fake1:Inertia keeps you moving.']);
 
     const preview = await app.inject({ method: 'POST', url: '/api/v1/voice/preview', headers: t, payload: { language: 'ar' } });
     expect(preview.headers['content-type']).toBe('audio/wav');
     expect(speech.calls.at(-1)).toBe('voice_fake1:مرحبًا، كيف حالك؟');
+
+    // A later TTS model id must not drop the recorded voice: settings still shows it, and lessons must use it.
+    await db.update(voiceProfiles).set({ modelId: 'gemini-tts-old' });
+    expect((await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Same teacher.' } })).statusCode).toBe(200);
+    expect(speech.calls.at(-1)).toBe('voice_fake1:Same teacher.');
+  });
+
+  it('narrates an organization-owned course in its editor’s voice, never a plain assigned teacher’s', async () => {
+    const { app, speech, put } = await setup();
+    await createUser('teacher', 'teacher2');
+    await createUser('organization', 'organization1');
+    const sc = await login(app, 'organization1');
+    const t2 = await login(app, 'teacher2');
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: sc, payload: { title: 'Maths', language: 'en', audience: { targetAudience: 'Grade 3' } } })).json<{ id: string }>();
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: sc, payload: { targetAudience: 'Grade 3', description: 'Addition' } })).json<{ id: string }>();
+    const idOf = async (u: string) => (await db.select({ id: users.id }).from(users).where(eq(users.username, u)))[0]?.id ?? '';
+    // teacher2 only teaches it (records a voice first); teacher1 edits it.
+    await db.insert(courseStaff).values([
+      { courseId: course.id, userId: await idOf('teacher2'), role: 'teacher' },
+      { courseId: course.id, userId: await idOf('teacher1'), role: 'editor' },
+    ]);
+    await put(clips, t2); // voice_fake1: the assigned teacher's
+    const say = (text: string) => app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: sc, payload: { text } });
+    await say('Before.');
+    expect(speech.calls.at(-1)).toBe('Before.'); // no editor voice yet: the server voice
+    const narrator = async () => (await app.inject({ url: `/api/v1/courses/${course.id}`, headers: sc })).json<{ course: { narrator: string | null } }>().course.narrator;
+    expect(await narrator()).toBeNull();
+    await put(); // voice_fake2: the editor's
+    expect(await narrator()).toBe('teacher1'); // the organization sees whose voice narrates its course
+    await say('Two plus two.');
+    expect(speech.calls.at(-1)).toBe('voice_fake2:Two plus two.');
+
+    // Any listener hears the editor's voice; a saved part's clip is stored on first play and reused by everyone.
+    const part = { title: 'Adding', content: 'Two and two make four.', question: null, visuals: [], diagramFocus: null };
+    await db.insert(teachingParts).values({ lessonId: lesson.id, position: 0, type: 'explanation', title: part.title, content: part.content });
+    const clip = must(partClips(part, 'en')[0]);
+    await createUser('student', 'student1');
+    const s1 = await login(app, 'student1');
+    await db.insert(courseMembers).values({ courseId: course.id, userId: await idOf('student1') });
+    const hear = (who: Record<string, string>) => app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: who, payload: { text: clip } });
+    const before = speech.calls.length;
+    expect((await hear(s1)).statusCode).toBe(200);
+    expect(speech.calls.slice(before)).toEqual([`voice_fake2:${clip}`]);
+    expect((await hear(sc)).statusCode).toBe(200);
+    expect((await hear(t2)).statusCode).toBe(200);
+    expect(speech.calls).toHaveLength(before + 1); // cached: the organization and the other teacher got the same clip
+    // Tutor replies (not part clips) are never stored.
+    await say('A reply.');
+    await say('A reply.');
+    expect(speech.calls.filter((c) => c === 'voice_fake2:A reply.')).toHaveLength(2);
+  });
+
+  it('re-narrates saved parts in the new voice, stored in object storage, and removes the old clips', async () => {
+    const speech = fakeSpeech();
+    const jobs = inlineJobs();
+    const blobs = memoryBlobs();
+    const app = await makeApp({}, [fakeProvider('gemini-flash')], jobs, fakeEmbedder(), speech, undefined, undefined, blobs);
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Maths', language: 'en', audience: { targetAudience: 'Grade 3' } } })).json<{ id: string }>();
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 3', description: 'Addition' } })).json<{ id: string }>();
+    const part = { title: 'Adding', content: 'Two and two make four.', question: null, visuals: [], diagramFocus: null };
+    await db.insert(teachingParts).values({ lessonId: lesson.id, position: 0, type: 'explanation', title: part.title, content: part.content });
+    const clip = must(partClips(part, 'en')[0]);
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: clip } });
+    const old = blobs.keys();
+    expect(old).toHaveLength(1);
+
+    // Course voice changes: the old clip leaves storage and the part is narrated again in the new voice.
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload: { narrationVoice: 'Puck' } })).statusCode).toBe(200);
+    await jobs.idle();
+    expect(speech.calls.at(-1)).toBe(`Puck:${clip}`);
+    const now = blobs.keys();
+    expect(now).toHaveLength(1);
+    expect(now).not.toEqual(old);
+    const before = speech.calls.length;
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: clip } });
+    expect(speech.calls).toHaveLength(before); // listeners get the stored clip
+
+    // Recording a voice (the course uses it on 'auto') re-narrates too.
+    await app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload: { narrationVoice: 'auto' } });
+    await jobs.idle();
+    await app.inject({ method: 'PUT', url: '/api/v1/voice', headers: t, payload: clips });
+    await jobs.idle();
+    expect(speech.calls.at(-1)).toBe(`voice_fake1:${clip}`);
+    expect(blobs.keys()).toHaveLength(1);
   });
 
   it('falls back to the server Gemini voice when the cloned voice fails, without caching it as the clone', async () => {
@@ -84,8 +174,8 @@ describe('teacher voice cloning', () => {
       return real(text, signal, language, voice, accent);
     };
     const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
-    const say = () => app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/speech`, headers: t, payload: { text: 'Hi.' } });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+    const say = () => app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Hi.' } });
     const res = await say();
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toBe('audio/wav');
@@ -93,6 +183,22 @@ describe('teacher voice cloning', () => {
     speech.synthesize = real; // clone recovered: the next request uses it, not a cached fallback clip
     await say();
     expect(speech.calls.at(-1)).toBe('voice_fake1:Hi.');
+  });
+
+  it('does not retry in another voice when the provider is rate limited (the quota is shared)', async () => {
+    const speech = fakeSpeech();
+    const { app, t, put } = await setup(speech);
+    await put();
+    let calls = 0;
+    speech.synthesize = () => {
+      calls++;
+      return Promise.reject(new LlmError('AI_RATE_LIMITED', true));
+    };
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+    const res = await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Hi.' } });
+    expect(res.statusCode).toBe(429);
+    expect(calls).toBe(1);
   });
 
   it('another teacher never gets someone else’s voice', async () => {
@@ -103,8 +209,8 @@ describe('teacher voice cloning', () => {
     expect((await app.inject({ url: '/api/v1/voice', headers: t2 })).json().voice).toBeNull();
     expect((await app.inject({ method: 'POST', url: '/api/v1/voice/preview', headers: t2, payload: { language: 'en' } })).statusCode).toBe(404);
     const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t2, payload: { title: 'Chem', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t2, payload: { targetAudience: 'Grade 10', description: 'Atoms' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/speech`, headers: t2, payload: { text: 'Atoms.' } });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t2, payload: { targetAudience: 'Grade 10', description: 'Atoms' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t2, payload: { text: 'Atoms.' } });
     expect(speech.calls).toEqual(['Atoms.']);
   });
 
@@ -134,35 +240,52 @@ describe('teacher voice cloning', () => {
   });
 });
 
-describe('narration voice per course and section', () => {
-  it('uses the course choice, lets a section override it, and validates against the allowlist', async () => {
+describe('narration voice per course and lesson', () => {
+  it('uses the course choice, lets a lesson override it, and validates against the allowlist', async () => {
     const { app, speech, t, put } = await setup();
     await put();
     const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string; narrationVoice: string }>();
     expect(course.narrationVoice).toBe('auto');
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string; narrationVoice: string | null }>();
-    expect(section.narrationVoice).toBeNull();
-    const say = (text: string) => app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/speech`, headers: t, payload: { text } });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string; narrationVoice: string | null }>();
+    expect(lesson.narrationVoice).toBeNull();
+    const say = (text: string) => app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text } });
 
     await say('one');
+    expect(speech.calls[0]).toBe('voice_fake1:one');
     expect((await app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload: { narrationVoice: 'Puck' } })).json().narrationVoice).toBe('Puck');
     await say('two');
-    expect((await app.inject({ method: 'PATCH', url: `/api/v1/sections/${section.id}`, headers: t, payload: { narrationVoice: 'mine' } })).json().narrationVoice).toBe('mine');
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/lessons/${lesson.id}`, headers: t, payload: { narrationVoice: 'mine' } })).json().narrationVoice).toBe('mine');
     await say('three');
-    await app.inject({ method: 'PATCH', url: `/api/v1/sections/${section.id}`, headers: t, payload: { narrationVoice: null } });
+    await app.inject({ method: 'PATCH', url: `/api/v1/lessons/${lesson.id}`, headers: t, payload: { narrationVoice: null } });
     await say('four');
     expect(speech.calls).toEqual(['voice_fake1:one', 'Puck:two', 'voice_fake1:three', 'Puck:four']);
 
     expect((await app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload: { narrationVoice: 'Say something rude' } })).statusCode).toBe(400);
-    expect((await app.inject({ method: 'PATCH', url: `/api/v1/sections/${section.id}`, headers: t, payload: { narrationVoice: 'voice_someone_else' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/lessons/${lesson.id}`, headers: t, payload: { narrationVoice: 'voice_someone_else' } })).statusCode).toBe(400);
+  });
+
+  it('drops cached default-voice clips when the teacher records a voice, so every listener hears it next', async () => {
+    const { app, speech, t, put } = await setup();
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+    const part = { title: 'Start', content: 'Inertia keeps you moving.', question: null, visuals: [], diagramFocus: null };
+    await db.insert(teachingParts).values({ lessonId: lesson.id, position: 0, type: 'explanation', title: part.title, content: part.content });
+    const clip = must(partClips(part, 'en')[0]);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: clip } })).statusCode).toBe(200);
+    expect(speech.calls).toEqual([clip]);
+    expect(await db.select().from(ttsAudio)).toHaveLength(1);
+    await put();
+    expect(await db.select().from(ttsAudio)).toHaveLength(0);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: clip } })).statusCode).toBe(200);
+    expect(speech.calls.at(-1)).toBe(`voice_fake1:${clip}`);
   });
 
   it("'mine' without a cloned voice falls back to the server voice", async () => {
     const { app, speech, t } = await setup();
     const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     await app.inject({ method: 'PATCH', url: `/api/v1/courses/${course.id}`, headers: t, payload: { narrationVoice: 'mine' } });
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/speech`, headers: t, payload: { text: 'hello' } });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 10', description: 'Inertia' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'hello' } });
     expect(speech.calls).toEqual(['hello']);
   });
 });

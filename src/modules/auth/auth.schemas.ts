@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const roleSchema = z.enum(['admin', 'teacher', 'student']);
+export const roleSchema = z.enum(['admin', 'teacher', 'student', 'organization']);
 export const password = z.string().min(12, 'Password must be at least 12 characters').max(128);
 export const username = z
   .string()
@@ -19,12 +19,13 @@ export const publicUser = z.object({
 export type PublicUser = z.infer<typeof publicUser>;
 
 export const registerBody = z.object({
-  role: z.enum(['teacher', 'student']), // admins are never self-registered
+  role: z.enum(['teacher', 'student', 'organization']), // admins are never self-registered
   username,
   email: z.email().trim().toLowerCase().max(254),
   displayName: z.string().trim().min(1).max(80),
   password,
   locale: z.enum(['ar', 'en']).default('ar'),
+  grade: z.string().trim().max(40).default(''), // students only; ignored for other roles
 });
 
 export const loginBody = z.object({

@@ -158,7 +158,7 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
     voice,
     status: () => (!apiKey ? 'missing_credentials' : !modelId ? 'missing_model' : 'ready'),
     async synthesize(text, signal, language, chosen, accent) {
-      if (chosen?.startsWith('voice_')) return synthesizeCloned(text, signal, chosen);
+      if (chosen?.startsWith('voice_')) return synthesizeCloned(text, signal, chosen, language, accent);
       const res = await fetchWithRetry(`${BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
         method: 'POST',
         headers,
@@ -229,7 +229,7 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
   };
 
   /** Cloned voices are only documented on the Interactions API, not generateContent. */
-  async function synthesizeCloned(text: string, signal: AbortSignal, voiceId: string) {
+  async function synthesizeCloned(text: string, signal: AbortSignal, voiceId: string, language?: 'ar' | 'en', accent?: string) {
     const res = await fetchWithRetry(`${BASE}/interactions`, {
       method: 'POST',
       headers,
@@ -237,7 +237,8 @@ export function geminiSpeech(apiKey: string, modelId: string, voice: string): Sp
         model: modelId,
         input: [{ type: 'user_input', content: [{ type: 'text', text }] }],
         response_format: { type: 'audio' },
-        generation_config: { speech_config: [{ voice: voiceId }] },
+        // Interactions API spells it 'language' (it rejects language_code with a 400).
+        generation_config: { speech_config: [{ voice: voiceId, language: ttsLanguageCode(language, accent) }] },
       }),
       signal,
     });
@@ -262,9 +263,12 @@ export function voiceIdOf(body: unknown): string | null {
   return null;
 }
 
-/** Last audio part of the model output: `steps[type=model_output].content[type=audio].data`. */
+/** Last audio part of the model output: `output_audio.data`, or `steps[type=model_output].content[type=audio].data`. */
 export function interactionAudio(body: unknown): string | null {
-  const steps = (body as { steps?: { type?: string; content?: { type?: string; data?: unknown }[] }[] } | null)?.steps ?? [];
+  const b = body as { output_audio?: { data?: unknown }; outputAudio?: { data?: unknown }; steps?: { type?: string; content?: { type?: string; data?: unknown }[] }[] } | null;
+  const direct = b?.output_audio?.data ?? b?.outputAudio?.data;
+  if (typeof direct === 'string' && direct) return direct;
+  const steps = b?.steps ?? [];
   const parts = steps.filter((st) => st.type === 'model_output').flatMap((st) => st.content ?? []).filter((c) => c.type === 'audio' && typeof c.data === 'string');
   return (parts.at(-1)?.data as string | undefined) ?? null;
 }

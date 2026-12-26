@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sectionPlanSchema, stripGeometricShapes, updatePartBody } from './courses.schemas.js';
+import { lessonPlanSchema, stripGeometricShapes, updatePartBody } from './courses.schemas.js';
 
 const base = {
   title: 'Inertia',
@@ -25,9 +25,9 @@ const base = {
   ],
 };
 
-describe('sectionPlanSchema', () => {
+describe('lessonPlanSchema', () => {
   it('accepts omitted nulls, string durations and uppercase option ids', () => {
-    const parsed = sectionPlanSchema.safeParse({ ...base, durationMinutes: '25.4' });
+    const parsed = lessonPlanSchema.safeParse({ ...base, durationMinutes: '25.4' });
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
     expect(parsed.data.durationMinutes).toBe(25);
@@ -36,7 +36,7 @@ describe('sectionPlanSchema', () => {
   });
 
   it('strips decorative geometric shapes from part content instead of keeping them', () => {
-    const parsed = sectionPlanSchema.safeParse({
+    const parsed = lessonPlanSchema.safeParse({
       ...base,
       parts: [
         { ...base.parts[0], content: 'Hello ▼ world\n■ item' },
@@ -67,9 +67,9 @@ describe('stripGeometricShapes', () => {
   });
 });
 
-describe('sectionPlanSchema answers', () => {
+describe('lessonPlanSchema answers', () => {
   it('still rejects a multiple-choice without a matching answer id', () => {
-    const parsed = sectionPlanSchema.safeParse({
+    const parsed = lessonPlanSchema.safeParse({
       ...base,
       parts: [base.parts[0], { ...base.parts[1], correctOptionId: 'z' }, base.parts[2]],
     });

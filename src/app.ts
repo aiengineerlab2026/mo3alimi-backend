@@ -23,11 +23,21 @@ import { generateAssessmentBody } from './modules/assessments/assessments.schema
 import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/assessments.service.js';
 import { coursesRoutes } from './modules/courses/courses.routes.js';
 import { videosRoutes } from './modules/courses/videos.routes.js';
+import { communityRoutes } from './modules/courses/community.routes.js';
+import { exercisesRoutes } from './modules/exercises/exercises.routes.js';
+import { createExercisesService, EXERCISE_JOB } from './modules/exercises/exercises.service.js';
+import { messagesRoutes } from './modules/messages/messages.routes.js';
+import { createMessagesService } from './modules/messages/messages.service.js';
+import { organizationsRoutes } from './modules/organizations/organizations.routes.js';
+import { createOrganizationsService } from './modules/organizations/organizations.service.js';
+import { notificationsRoutes } from './modules/notifications/notifications.routes.js';
+import { createCommunityService } from './modules/courses/community.service.js';
 import { createVideosService } from './modules/courses/videos.service.js';
 import { localStore, supabaseStore, type ObjectStore } from './shared/storage.js';
 import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
 import { createTutoringService } from './modules/tutoring/tutoring.service.js';
-import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, LOGO_JOB } from './modules/courses/courses.service.js';
+import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, LOGO_JOB, REVOICE_JOB, SPEECH_JOB } from './modules/courses/courses.service.js';
+import type { BlobStore } from './shared/r2.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
 import { promptsRoutes } from './modules/prompts/prompts.routes.js';
@@ -42,6 +52,8 @@ export interface AppDeps {
   llmProviders?: LlmProvider[]; // tests inject fake providers
   embedder?: Embedder;
   speech?: SpeechSynth;
+  /** Narration clip storage (tests use memoryStore()). */
+  blobs?: BlobStore;
   image?: ImageGen; // tests inject a fake image model
   jobs?: JobQueue; // tests inject an inline runner
   store?: ObjectStore; // tests inject memoryStore()
@@ -87,7 +99,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     app.addHook('onClose', () => created.pool.end());
   }
   const auth = createAuthService(db, env, app.log);
-  const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech, deps.image);
+  const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech, deps.image, deps.blobs);
   let queue = deps.jobs;
   if (!queue) {
     const boss = pgBossJobs(env.DATABASE_URL, app.log);
@@ -100,17 +112,24 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     ((env.MEDIA_STORAGE ?? (env.NODE_ENV === 'production' ? 'supabase' : 'local')) === 'supabase' ? supabaseStore(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, env.MEDIA_BUCKET) : localStore(env.MEDIA_LOCAL_DIR));
   const videos = createVideosService(db, store, env.MEDIA_MAX_VIDEO_MB * 1024 * 1024);
   const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
-  const courses = createCoursesService(db, ai, queue, async (owner, sectionId) => {
+  const courses = createCoursesService(db, ai, queue, async (owner, lessonId) => {
     if (!late.assessments) throw new Error('assessments service not ready');
-    return late.assessments.requestGeneration(owner, sectionId, generateAssessmentBody.parse({}), `section-assessment-${sectionId}`);
+    return late.assessments.requestGeneration(owner, lessonId, generateAssessmentBody.parse({}), `lesson-assessment-${lessonId}`);
   }, videos);
   await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
+  await queue.register(SPEECH_JOB, ({ id }) => courses.runSpeech(id));
+  await queue.register(REVOICE_JOB, ({ id }) => courses.runRevoice(id));
+  ai.hooks.narratorChanged = async (ids) => {
+    for (const courseId of ids) await courses.revoiceCourse(courseId);
+  };
   await queue.register(LOGO_JOB, ({ id }) => courses.runImage('logo', id));
   await queue.register(BANNER_JOB, ({ id }) => courses.runImage('banner', id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
   const tutoring = createTutoringService(db, ai, courses, videos);
+  const exercises = createExercisesService(db, ai, queue);
+  await queue.register(EXERCISE_JOB, ({ id }) => exercises.runGeneration(id));
 
   await app.register(helmet, {
     contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
@@ -137,11 +156,16 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
 
   await app.register(healthRoutes, { db });
   await app.register(authRoutes, { prefix: '/api/v1', auth });
-  await app.register(chatRoutes, { prefix: '/api/v1', db, ai });
+  await app.register(chatRoutes, { prefix: '/api/v1', db, ai, courses });
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });
   await app.register(videosRoutes, { prefix: '/api/v1', videos, courses });
+  await app.register(communityRoutes, { prefix: '/api/v1', community: createCommunityService(db) });
+  await app.register(exercisesRoutes, { prefix: '/api/v1', exercises });
+  await app.register(messagesRoutes, { prefix: '/api/v1', messages: createMessagesService(db) });
+  await app.register(organizationsRoutes, { prefix: '/api/v1', organizations: createOrganizationsService(db) });
+  await app.register(notificationsRoutes, { prefix: '/api/v1', db });
   await app.register(tutoringRoutes, { prefix: '/api/v1', tutoring });
   await app.register(assessmentsRoutes, { prefix: '/api/v1', assessments });
   await app.register(voiceRoutes, { prefix: '/api/v1', ai });

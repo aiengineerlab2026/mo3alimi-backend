@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramText, pruneUnmapped, sectionDiagramSchema, unmappedNodes } from './diagrams.js';
+import { anchorCues, bindCues, bindDiagrams, bindFocus, diagramText, pruneUnmapped, lessonDiagramSchema, unmappedNodes } from './diagrams.js';
 
 const flow = {
   id: 'cycle',
@@ -136,7 +136,7 @@ describe('anchorCues', () => {
 });
 
 describe('bindFocus', () => {
-  const d = sectionDiagramSchema.parse(flow);
+  const d = lessonDiagramSchema.parse(flow);
 
   it('returns no diagram when the part names nothing on it (no first-nodes fallback)', () => {
     expect(bindFocus({ diagramId: 'cycle', nodes: ['ghost'], edges: [], cues: [] }, [d])).toBeNull();
@@ -148,7 +148,7 @@ describe('bindFocus', () => {
   });
 
   it('keeps semantic node types, icons, groups and the chart type', () => {
-    const typed = sectionDiagramSchema.parse({ ...flow, nodes: [{ id: 'evap', label: 'Evaporation', type: 'process', icon: 'cloud', group: 'Sky' }, { id: 'rain', label: 'Rain', type: 'output' }] });
+    const typed = lessonDiagramSchema.parse({ ...flow, nodes: [{ id: 'evap', label: 'Evaporation', type: 'process', icon: 'cloud', group: 'Sky' }, { id: 'rain', label: 'Rain', type: 'output' }] });
     const { diagrams } = bindDiagrams([typed], []);
     expect(diagrams[0]?.nodes).toMatchObject([{ type: 'process', icon: 'cloud', group: 'Sky' }, { type: 'output', icon: null, group: '' }]);
     expect(diagrams[0]?.chartType).toBe('bar');

@@ -34,12 +34,12 @@ async function setup() {
   await createUser('student', 'student1');
   const t = await login(app, 'teacher1');
   const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10' } } })).json<{ id: string }>();
-  const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: '', description: 'Teach inertia with a bus.' } })).json<{ id: string }>();
-  await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+  const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: '', description: 'Teach inertia with a bus.' } })).json<{ id: string }>();
+  await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
   await queue.idle();
-  const detail = async () => (await app.inject({ method: 'GET', url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+  const detail = async () => (await app.inject({ method: 'GET', url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
   const keys = (await detail()).draft?.parts.map((p) => p.key) ?? [];
-  const begin = (body: object, h = t) => app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/videos`, headers: h, payload: body });
+  const begin = (body: object, h = t) => app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/videos`, headers: h, payload: body });
   const chunk = (id: string, offset: number, bytes: Buffer, h = t) =>
     app.inject({ method: 'PUT', url: `/api/v1/videos/${id}/chunks?offset=${offset}`, headers: { ...h, 'content-type': 'application/octet-stream' }, payload: bytes });
   /** Uploads a small video in one chunk and returns it. */
@@ -47,7 +47,7 @@ async function setup() {
     const v = (await begin({ partKey, fileName: 'clip.mp4', sizeBytes: 64, ...extra })).json<Video>();
     return (await chunk(v.id, 0, mp4(64))).json<Video>();
   };
-  return { app, t, store, section, keys, detail, begin, chunk, upload, login: (u: string) => login(app, u) };
+  return { app, t, store, lesson, keys, detail, begin, chunk, upload, login: (u: string) => login(app, u) };
 }
 
 describe('part videos', () => {
@@ -83,7 +83,8 @@ describe('part videos', () => {
 
     for (const url of [`/api/v1/videos/${v.id}/stream`, `/api/v1/videos/${v.id}`]) {
       expect((await app.inject({ method: 'GET', url })).statusCode).toBe(401);
-      expect((await app.inject({ method: 'GET', url, headers: await as('student1') })).statusCode).toBe(403);
+      // Playback is open to members (a non-member student gets 404); managing videos is teacher-only (403).
+      expect((await app.inject({ method: 'GET', url, headers: await as('student1') })).statusCode).toBe(url.endsWith('/stream') ? 404 : 403);
       const other = await app.inject({ method: 'GET', url, headers: t2 });
       expect(other.statusCode).toBe(404);
       expect(other.body).not.toContain('lesson.mp4');
@@ -100,7 +101,7 @@ describe('part videos', () => {
   });
 
   it('replaces a video, keeps captions and settings, and cleans up when the part goes', async () => {
-    const { app, t, store, keys, upload, detail, section } = await setup();
+    const { app, t, store, keys, upload, detail, lesson } = await setup();
     const first = await upload(keys[1] ?? '', { required: true });
     const bad = await app.inject({ method: 'PUT', url: `/api/v1/videos/${first.id}/captions`, headers: { ...t, 'content-type': 'text/vtt' }, payload: 'not captions' });
     expect(bad.statusCode).toBe(422);
@@ -109,31 +110,31 @@ describe('part videos', () => {
 
     const second = await upload(keys[1] ?? '');
     expect(second).toMatchObject({ required: true, hasCaptions: true });
-    const list = (await app.inject({ method: 'GET', url: `/api/v1/sections/${section.id}/videos`, headers: t })).json<{ items: Video[] }>();
+    const list = (await app.inject({ method: 'GET', url: `/api/v1/lessons/${lesson.id}/videos`, headers: t })).json<{ items: Video[] }>();
     expect(list.items.map((x) => x.id)).toEqual([second.id]);
     expect(store.objects.size).toBe(1);
     expect((await app.inject({ method: 'GET', url: `/api/v1/videos/${second.id}/captions`, headers: t })).body).toContain('Hello');
 
     // Accepting keeps the part keys, so the video stays with its part.
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t });
     expect((await detail()).parts.map((p) => p.partKey)).toEqual(keys);
     expect(store.objects.size).toBe(1);
     // Deleting the part deletes its video and file.
-    const parts = (await app.inject({ method: 'GET', url: `/api/v1/sections/${section.id}`, headers: t })).json<{ parts: { id: string }[] }>().parts;
+    const parts = (await app.inject({ method: 'GET', url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<{ parts: { id: string }[] }>().parts;
     await app.inject({ method: 'DELETE', url: `/api/v1/parts/${parts[1]?.id ?? ''}`, headers: t });
-    expect((await app.inject({ method: 'GET', url: `/api/v1/sections/${section.id}/videos`, headers: t })).json<{ items: Video[] }>().items).toEqual([]);
+    expect((await app.inject({ method: 'GET', url: `/api/v1/lessons/${lesson.id}/videos`, headers: t })).json<{ items: Video[] }>().items).toEqual([]);
     expect(store.objects.size).toBe(0);
   });
 
   it('shows the video after the part is understood; a required one must be watched or have failed to play', async () => {
-    const { app, t, keys, section, upload } = await setup();
+    const { app, t, keys, lesson, upload } = await setup();
     const required = await upload(keys[0] ?? '', { required: true });
     await upload(keys[1] ?? '');
     const turn = async (v: View, action: string) =>
       app.inject({ method: 'POST', url: `/api/v1/learning-sessions/${v.id}/turns`, headers: t, payload: { turnId: `turn-${Math.random().toString(36).slice(2)}`, version: v.version, action } });
     const progress = (v: View, body: object) => app.inject({ method: 'POST', url: `/api/v1/learning-sessions/${v.id}/video`, headers: t, payload: body });
 
-    let v = (await app.inject({ method: 'POST', url: '/api/v1/learning-sessions', headers: t, payload: { sectionId: section.id, source: 'draft' } })).json<View>();
+    let v = (await app.inject({ method: 'POST', url: '/api/v1/learning-sessions', headers: t, payload: { lessonId: lesson.id, source: 'draft' } })).json<View>();
     expect(v).toMatchObject({ videoStage: false, part: { index: 0, video: { id: required.id, required: true, completed: false } } });
     v = (await turn(v, 'understood')).json<View>();
     expect(v).toMatchObject({ videoStage: true, part: { index: 0 } });
@@ -159,11 +160,11 @@ describe('part videos', () => {
   });
 
   it('never blocks the lesson when a required video fails to play', async () => {
-    const { app, t, keys, section, upload } = await setup();
+    const { app, t, keys, lesson, upload } = await setup();
     const video = await upload(keys[0] ?? '', { required: true });
     const turn = async (v: View, action: string) =>
       (await app.inject({ method: 'POST', url: `/api/v1/learning-sessions/${v.id}/turns`, headers: t, payload: { turnId: `turn-${Math.random().toString(36).slice(2)}`, version: v.version, action } })).json<View>();
-    let v = (await app.inject({ method: 'POST', url: '/api/v1/learning-sessions', headers: t, payload: { sectionId: section.id, source: 'draft', part: 0 } })).json<View>();
+    let v = (await app.inject({ method: 'POST', url: '/api/v1/learning-sessions', headers: t, payload: { lessonId: lesson.id, source: 'draft', part: 0 } })).json<View>();
     v = await turn(v, 'understood');
     v = (await app.inject({ method: 'POST', url: `/api/v1/learning-sessions/${v.id}/video`, headers: t, payload: { videoId: video.id, position: 0, duration: 0, event: 'failed' } })).json<View>();
     v = await turn(v, 'video_continue');

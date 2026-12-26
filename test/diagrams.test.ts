@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
-import { DIAGRAM_REGENERATE_SYSTEM_PROMPT } from '../src/modules/courses/section-generation-prompts.js';
+import { DIAGRAM_REGENERATE_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
 import { llmSettings } from '../src/db/schema.js';
@@ -60,7 +60,7 @@ type Detail = {
   parts: { diagramFocus: { diagramId: string; nodes: string[] } | null }[];
 };
 
-describe('section diagrams', () => {
+describe('lesson diagrams', () => {
   it('stores a generated diagram once and lets two parts share it', async () => {
     const plan = {
       title: 'Water',
@@ -76,16 +76,16 @@ describe('section diagrams', () => {
       ],
     };
     const { app, queue, t, course } = await setup(plan);
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 6', description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 6', description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
 
-    const review = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    const review = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(review.draft?.diagrams.map((d) => d.id)).toEqual(['cycle']);
     expect(review.draft?.parts.map((p) => p.diagramFocus?.diagramId ?? null)).toEqual(['cycle', 'cycle', null]);
     expect(review.draft?.parts[0]?.diagramFocus?.nodes).toEqual(['evap']);
 
-    const saved = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t })).json<Detail>();
+    const saved = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t })).json<Detail>();
     expect(saved.diagrams.map((d) => d.id)).toEqual(['cycle']);
     expect(saved.parts.map((p) => p.diagramFocus?.diagramId ?? null)).toEqual(['cycle', 'cycle', null]);
   });
@@ -111,10 +111,10 @@ describe('section diagrams', () => {
       parts: [part('introduction'), part('concept'), part('summary')],
     };
     const { app, queue, t, course } = await setup(plan);
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach reading a simple table of results without inventing numbers.' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { description: 'Teach reading a simple table of results without inventing numbers.' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
-    const review = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    const review = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(review.draft?.diagrams).toEqual([]);
   });
 
@@ -129,15 +129,15 @@ describe('section diagrams', () => {
       parts: [part('introduction', { diagramFocus: { diagramId: 'cycle', nodes: ['evap', 'rain'], edges: [], cues: [] } }), part('concept'), part('summary')],
     };
     const { app, queue, t, course } = await setup(plan);
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t });
 
     const patched = (
       await app.inject({
         method: 'PATCH',
-        url: `/api/v1/sections/${section.id}/diagrams/cycle`,
+        url: `/api/v1/lessons/${lesson.id}/diagrams/cycle`,
         headers: t,
         payload: { ...flow, title: 'The water cycle' },
       })
@@ -145,9 +145,9 @@ describe('section diagrams', () => {
     expect(patched.diagrams[0]?.title).toBe('The water cycle');
 
     const t2 = await login(app, 'teacher2');
-    expect((await app.inject({ method: 'PATCH', url: `/api/v1/sections/${section.id}/diagrams/cycle`, headers: t2, payload: { ...flow, title: 'Stolen' } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/lessons/${lesson.id}/diagrams/cycle`, headers: t2, payload: { ...flow, title: 'Stolen' } })).statusCode).toBe(404);
 
-    const gone = (await app.inject({ method: 'DELETE', url: `/api/v1/sections/${section.id}/diagrams/cycle`, headers: t })).json<Detail>();
+    const gone = (await app.inject({ method: 'DELETE', url: `/api/v1/lessons/${lesson.id}/diagrams/cycle`, headers: t })).json<Detail>();
     expect(gone.diagrams).toEqual([]);
     expect(gone.parts[0]?.diagramFocus).toBeNull();
   });
@@ -168,11 +168,11 @@ describe('section diagrams', () => {
       }
       return JSON.stringify(plan);
     });
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { description: 'Teach the water cycle in everyday terms for the class.' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t });
-    const next = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/diagrams/cycle/regenerate`, headers: t })).json<Detail>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t });
+    const next = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/diagrams/cycle/regenerate`, headers: t })).json<Detail>();
     expect(next.diagrams[0]).toMatchObject({ id: 'cycle', title: 'Redrawn cycle' });
   });
 
@@ -191,10 +191,10 @@ describe('section diagrams', () => {
       ],
     };
     const { app, queue, t, course } = await setup(plan);
-    const section = (
+    const lesson = (
       await app.inject({
         method: 'POST',
-        url: `/api/v1/courses/${course.id}/sections`,
+        url: `/api/v1/courses/${course.id}/lessons`,
         headers: t,
         payload: {
           description: 'Teach the water cycle in everyday terms for the class.',
@@ -205,9 +205,9 @@ Evaporation -> Rain: cools`,
         },
       })
     ).json<{ id: string }>();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
     await queue.idle();
-    const review = (await app.inject({ url: `/api/v1/sections/${section.id}`, headers: t })).json<Detail>();
+    const review = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(review.draft?.diagrams.map((d) => d.id)).toEqual(['flow']);
     expect(review.draft?.parts.map((p) => p.diagramFocus?.diagramId ?? null)).toEqual(['flow', 'flow', null]);
     expect(review.draft?.parts[0]?.diagramFocus?.nodes).toEqual(['evaporation']);

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { aiUsage, llmSettings, ttsAudio, voiceProfiles } from '../../db/schema.js';
+import { r2Store, type BlobStore } from '../../shared/r2.js';
+import { aiUsage, courses, courseStaff, llmSettings, ttsAudio, voiceProfiles } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { AppError } from '../../shared/http/errors.js';
 import { LlmError, MODEL_KEYS, type Embedder, type LlmEvent, type LlmProvider, type ImageGen, type LlmRequest, type ModelKey, type SpeechSynth, VoiceRejectedError } from './llm.js';
@@ -71,9 +72,17 @@ function checkClip(buf: Buffer, min: number, max: number) {
 export const VOICE_ENGINES = ['gemini', 'browser'] as const;
 export type VoiceEngine = (typeof VOICE_ENGINES)[number];
 
-export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth, imageOverride?: ImageGen) {
+export function createAiService(db: Db, env: Env, providers?: LlmProvider[], embedderOverride?: Embedder, speechOverride?: SpeechSynth, imageOverride?: ImageGen, blobOverride?: BlobStore) {
   const embedder = embedderOverride ?? geminiEmbedder(env.GEMINI_API_KEY, env.GEMINI_EMBEDDING_MODEL);
   const speech = speechOverride ?? geminiSpeech(env.GEMINI_API_KEY, env.GEMINI_TTS_MODEL, env.GEMINI_TTS_VOICE);
+  const blobs = blobOverride ?? r2Store(env.R2_ENDPOINT, env.R2_BUCKET, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY);
+  async function removeClips(rows: { key: string; storageKey: string | null }[]) {
+    for (const r of rows) {
+      // ponytail: one DELETE per object; use S3 DeleteObjects if lessons grow to hundreds of clips.
+      if (r.storageKey) await blobs.remove(r.storageKey);
+      await db.delete(ttsAudio).where(eq(ttsAudio.key, r.key));
+    }
+  }
   const imager = imageOverride ?? geminiImage(env.GEMINI_API_KEY, env.GEMINI_IMAGE_MODEL);
   const all = providers ?? [geminiProvider(env.GEMINI_API_KEY, env.GEMINI_MODEL), openAiProvider(env.OPENAI_API_KEY, env.OPENAI_MODEL)];
   const byKey = new Map(all.map((p) => [p.key, p]));
@@ -118,9 +127,31 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
   }
 
   async function voiceIdFor(userId: string) {
-    const [row] = await db.select({ id: voiceProfiles.providerVoiceId, modelId: voiceProfiles.modelId }).from(voiceProfiles).where(eq(voiceProfiles.userId, userId)).limit(1);
-    // A voice belongs to the model that made it; after a model change, fall back to the prebuilt voice.
-    return row && row.modelId === speech.modelId ? row.id : undefined;
+    const [row] = await db.select({ id: voiceProfiles.providerVoiceId }).from(voiceProfiles).where(eq(voiceProfiles.userId, userId)).limit(1);
+    // Gemini voice ids are project-scoped and work on the TTS models that support replication; a later
+    // GEMINI_TTS_MODEL change must not silently drop the teacher's recorded voice back to Kore.
+    return row?.id;
+  }
+
+  /** Courses this user narrates (owner, or editor of an organization-owned course). */
+  async function coursesNarratedBy(userId: string) {
+    const owned = await db.select({ id: courses.id }).from(courses).where(eq(courses.ownerId, userId));
+    const edited = await db
+      .select({ id: courseStaff.courseId })
+      .from(courseStaff)
+      .where(and(eq(courseStaff.userId, userId), eq(courseStaff.role, 'editor')));
+    return [...new Set([...owned, ...edited].map((r) => r.id))];
+  }
+
+  /** Set by the composition root: re-narrates these courses (courses module) after a narrator's voice changes. */
+  const hooks: { narratorChanged?: (courseIds: string[]) => Promise<void> } = {};
+
+  /** Drop cached clips (R2 objects too) so every listener hears the current narrator voice, then re-narrate. */
+  async function dropNarratorClips(userId: string) {
+    const ids = await coursesNarratedBy(userId);
+    if (!ids.length) return;
+    await removeClips(await db.select({ key: ttsAudio.key, storageKey: ttsAudio.storageKey }).from(ttsAudio).where(inArray(ttsAudio.courseId, ids)));
+    await hooks.narratorChanged?.(ids);
   }
 
   async function record(caller: AiCaller, p: { key: string; modelId: string }, started: number, usage: { inputTokens: number; outputTokens: number }, error?: string) {
@@ -162,6 +193,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
   }
 
   return {
+    hooks,
     stream,
     resolveActive,
     embeddingModel: () => embedder.modelId,
@@ -224,8 +256,15 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
         .onConflictDoUpdate({ target: voiceProfiles.userId, set: { providerVoiceId: voiceId, modelId: speech.modelId, consentLocale, createdAt: new Date() } });
       // ponytail: best effort; a voice the provider keeps is auto-deleted after a year unused.
       if (previous) await speech.deleteVoice(previous, AbortSignal.timeout(env.AI_TIMEOUT_MS)).catch(() => undefined);
+      await dropNarratorClips(caller.userId);
       await audit(db, { actorId: caller.userId, action: 'voice.cloned', targetType: 'user', targetId: caller.userId, metadata: { consentLocale, replaced: !!previous } });
       return this.voiceProfile(caller.userId);
+    },
+
+    /** The first of these users with a usable recorded voice (who "my voice" narration speaks as), or null. */
+    async narratorOf(userIds: readonly string[]) {
+      for (const id of userIds) if (await voiceIdFor(id)) return id;
+      return null;
     },
 
     /** Removes the voice at the provider first, then here, so a failure never leaves an orphan we can't find. */
@@ -238,6 +277,7 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
         throw toAppError(e instanceof LlmError ? e : new LlmError('AI_PROVIDER_ERROR'));
       }
       await db.delete(voiceProfiles).where(eq(voiceProfiles.userId, userId));
+      await dropNarratorClips(userId);
       await audit(db, { actorId: userId, action: 'voice.deleted', targetType: 'user', targetId: userId });
     },
 
@@ -300,32 +340,61 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
      * Locale is in the key so a dialect change (ar-EG → ar-XA) does not reuse misread clips.
      * The text is spoken, never interpreted: the TTS model has no tools and its output is audio only.
      */
-    async speech(caller: AiCaller, courseId: string, text: string, language: 'ar' | 'en' = 'en', voice?: { ownerId: string; choice: string; accent?: string }): Promise<Buffer> {
+    async speech(caller: AiCaller, courseId: string, lessonId: string, text: string, language: 'ar' | 'en' = 'en', voice?: { ownerIds: readonly string[]; choice: string; accent?: string }, save = true): Promise<{ wav: Buffer; key: string }> {
       if (speech.status() !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', 'No narration voice is configured on the server.');
-      // 'auto'/'mine' = the course owner's cloned voice when they made one, else the server's voice; or a prebuilt name.
-      // The voice is part of the cache key, so clips never mix voices.
-      const chosen = !voice ? undefined : voice.choice === 'auto' || voice.choice === 'mine' ? await voiceIdFor(voice.ownerId) : voice.choice;
-      const key = createHash('sha256').update(`${courseId}\0${speech.modelId}\0${chosen ?? speech.voice}\0${ttsLanguageCode(language, voice?.accent)}\0${text}`).digest('hex');
-      const [hit] = await db.select({ audio: ttsAudio.audio }).from(ttsAudio).where(and(eq(ttsAudio.key, key), eq(ttsAudio.courseId, courseId))).limit(1);
-      if (hit) return hit.audio;
+      // 'auto'/'mine' = the first cloned voice among ownerIds (the course owner, then its editors), else the server's
+      // voice; or a prebuilt name. The voice is part of the cache key, so clips never mix voices.
+      let chosen: string | undefined;
+      if (voice && (voice.choice === 'auto' || voice.choice === 'mine')) {
+        for (const id of voice.ownerIds) if ((chosen = await voiceIdFor(id))) break;
+      } else chosen = voice?.choice;
+      const key = createHash('sha256').update(`${courseId}\0${lessonId}\0${speech.modelId}\0${chosen ?? speech.voice}\0${ttsLanguageCode(language, voice?.accent)}\0${text}`).digest('hex');
+      const [hit] = await db.select({ audio: ttsAudio.audio, storageKey: ttsAudio.storageKey }).from(ttsAudio).where(and(eq(ttsAudio.key, key), eq(ttsAudio.courseId, courseId))).limit(1);
+      if (hit) {
+        const wav = hit.audio ?? (hit.storageKey ? await blobs.get(hit.storageKey).catch(() => null) : null);
+        if (wav) return { wav, key };
+        await db.delete(ttsAudio).where(eq(ttsAudio.key, key)); // object gone: synthesise again
+      }
       await assertQuota(caller.userId);
       const started = Date.now();
+      let wav: Buffer;
+      let fallback: boolean;
       try {
         const signal = AbortSignal.timeout(env.AI_TIMEOUT_MS);
-        const { wav, usage, fallback } = await speech.synthesize(text, signal, language, chosen, voice?.accent).then((r) => ({ ...r, fallback: false }), async (e: unknown) => {
+        const r = await speech.synthesize(text, signal, language, chosen, voice?.accent).then((x) => ({ ...x, fallback: false }), async (e: unknown) => {
           // A failing cloned voice falls back to the server's Gemini voice (not cached under the clone's key).
-          if (!chosen?.startsWith('voice_') || signal.aborted) throw e;
+          // A rate limit is shared by every voice on the key: retrying in another voice only burns more quota.
+          if (!chosen?.startsWith('voice_') || signal.aborted || (e instanceof LlmError && e.code === 'AI_RATE_LIMITED')) throw e;
           await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR');
           return { ...(await speech.synthesize(text, signal, language, undefined, voice?.accent)), fallback: true };
         });
-        await record(caller, speech, started, usage);
-        if (!fallback) await db.insert(ttsAudio).values({ key, courseId, modelId: speech.modelId, audio: wav }).onConflictDoNothing();
-        return wav;
+        await record(caller, speech, started, r.usage);
+        ({ wav, fallback } = r);
       } catch (e) {
         const code = e instanceof LlmError ? e.code : 'AI_PROVIDER_ERROR';
         await record(caller, speech, started, { inputTokens: 0, outputTokens: 0 }, code);
         throw toAppError(e instanceof LlmError ? e : new LlmError(code));
       }
+      if (save && !fallback) {
+        const storageKey = blobs.status === 'ready' ? `${courseId}/${lessonId}/${key}.wav` : null;
+        if (storageKey) await blobs.put(storageKey, wav, 'audio/wav');
+        await db.insert(ttsAudio).values({ key, courseId, lessonId, modelId: speech.modelId, audio: storageKey ? null : wav, storageKey }).onConflictDoNothing();
+      }
+      return { wav, key };
+    },
+
+    /** Removes a lesson's clips except `keep` (stored keys), from the database and object storage. */
+    async pruneSpeech(lessonId: string, keep: ReadonlySet<string> = new Set()) {
+      const rows = await db.select({ key: ttsAudio.key, storageKey: ttsAudio.storageKey }).from(ttsAudio).where(eq(ttsAudio.lessonId, lessonId));
+      const old = rows.filter((r) => !keep.has(r.key));
+      await removeClips(old);
+      return old.length;
+    },
+
+    /** Before a course or lesson is deleted: its clips' objects (the rows go with the cascade). */
+    async removeSpeech(scope: { courseId: string } | { lessonId: string }) {
+      const where = 'courseId' in scope ? eq(ttsAudio.courseId, scope.courseId) : eq(ttsAudio.lessonId, scope.lessonId);
+      await removeClips(await db.select({ key: ttsAudio.key, storageKey: ttsAudio.storageKey }).from(ttsAudio).where(where));
     },
 
     /** Structured output validated against `schema`; one retry on invalid output, then a safe failure. */

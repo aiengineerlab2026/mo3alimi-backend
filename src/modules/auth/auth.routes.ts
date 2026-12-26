@@ -4,7 +4,7 @@ import { requireUser } from '../../shared/http/access.js';
 import { loginBody, password, profile, profileBody, publicUser, registerBody, sessionResponse } from './auth.schemas.js';
 import type { AuthService } from './auth.service.js';
 
-const anyRole = { roles: ['admin', 'teacher', 'student'] as const };
+const anyRole = { roles: ['admin', 'teacher', 'student', 'organization'] as const };
 // Brute-force protection: much stricter than the global limit.
 const strict = { rateLimit: { max: 10, timeWindow: '1 minute' } };
 

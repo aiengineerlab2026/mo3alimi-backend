@@ -31,7 +31,7 @@ export const updateQuestionBody = z.object({ type: z.enum(QUESTION_TYPES).option
 export const assessmentView = z.object({
   id: z.uuid(),
   courseId: z.uuid(),
-  sectionId: z.uuid(),
+  lessonId: z.uuid(),
   title: z.string(),
   instructions: z.string(),
   source: z.enum(['manual', 'ai']),

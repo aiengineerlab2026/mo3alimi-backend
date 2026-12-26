@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { sectionDiagramSchema } from '../courses/diagrams.js';
+import { lessonDiagramSchema } from '../courses/diagrams.js';
 
 /** video_continue / video_skip leave a part's video stage (a required video must be watched, or have failed to play). */
 export const LEARNER_ACTIONS = ['message', 'understood', 'again', 'skip', 'video_continue', 'video_skip'] as const;
@@ -12,10 +12,10 @@ const ids = z.array(z.string().max(40)).max(12).default([]);
 const notes = z.array(z.string().max(160)).max(5).default([]);
 
 export const startSessionBody = z.object({
-  sectionId: z.uuid(),
-  /** draft = the section's draft under review; saved = its saved parts. */
+  lessonId: z.uuid(),
+  /** draft = the lesson's draft under review; saved = its saved parts. */
   source: z.enum(['draft', 'saved']),
-  /** Discard this user's earlier preview of the section and start over. */
+  /** Discard this user's earlier preview of the lesson and start over. */
   restart: z.boolean().default(false),
   /** Preview just this part (0-based): always a fresh session that ends after it. */
   part: z.number().int().min(0).max(19).optional(),
@@ -64,6 +64,11 @@ export const tutorTurnOutput = z.preprocess(
     diagramId: z.string().max(40).nullable().default(null).describe('The <diagrams> id that best supports this reply, or null to keep the current material.'),
     comprehension: z.enum(COMPREHENSION),
     nextAction: z.enum(NEXT_ACTIONS),
+    check: z
+      .object({ kind: z.enum(['choice', 'yes_no', 'text']), options: z.array(z.string().trim().min(1).max(160)).max(5).default([]) })
+      .nullable()
+      .default(null)
+      .describe('How the learner answers the question that ends this reply, or null when it asks nothing.'),
     illustration: z.string().trim().max(300).nullable().default(null).describe('A short description of one picture that would help this reply, or null.'),
     memory: z.object({ understood: notes, misconceptions: notes, preferences: notes }).default({ understood: [], misconceptions: [], preferences: [] }),
   }),
@@ -90,12 +95,12 @@ export const sessionView = z.object({
   voice: z.enum(['gemini', 'browser']),
   kind: z.enum(['preview', 'student']),
   status: z.enum(['active', 'finished']),
-  /** section = learn on from here; part = a single-part preview. */
-  scope: z.enum(['section', 'part']),
+  /** lesson = learn on from here; part = a single-part preview. */
+  scope: z.enum(['lesson', 'part']),
   version: z.number().int(),
   courseTitle: z.string(),
   language: z.enum(['ar', 'en']),
-  section: z.object({ id: z.uuid(), title: z.string(), index: z.number().int(), count: z.number().int() }),
+  lesson: z.object({ id: z.uuid(), title: z.string(), index: z.number().int(), count: z.number().int() }),
   part: z
     .object({
       index: z.number().int(),
@@ -116,24 +121,26 @@ export const sessionView = z.object({
     .nullable(),
   /** The part is done and its video is showing; video_continue / video_skip moves on. */
   videoStage: z.boolean(),
-  /** Course outline for the syllabus: section and part titles only (no content, no answers). */
+  /** Course outline for the syllabus: lesson and part titles only (no content, no answers). */
   syllabus: z.array(z.object({ id: z.uuid(), title: z.string(), parts: z.array(z.string()) })),
   attempts: z.number().int(),
   maxAttempts: z.number().int(),
-  /** Extra AI questions allowed in this section (snapshotted); asksUsed counts free-form questions only. */
+  /** Extra AI questions allowed in this lesson (snapshotted); asksUsed counts free-form questions only. */
   askLimit: z.number().int(),
   asksUsed: z.number().int(),
-  diagrams: z.array(sectionDiagramSchema),
+  diagrams: z.array(lessonDiagramSchema),
   messages: z.array(
     z.object({
       id: z.uuid(),
       role: z.enum(['tutor', 'learner']),
       text: z.string(),
-      sectionId: z.uuid(),
+      lessonId: z.uuid(),
       partIndex: z.number().int(),
       highlights: highlight.nullable(),
       /** The tutor suggested a picture for this reply: the client may ask for it (generated on demand). */
       illustration: z.boolean(),
+      /** How to answer the question this tutor message asks (shown under the latest one); clear = "Is that clear?". */
+      check: z.object({ kind: z.enum(['choice', 'yes_no', 'text', 'clear']), options: z.array(z.object({ id: z.string(), text: z.string() })) }).nullable(),
       createdAt: z.date(),
     }),
   ),

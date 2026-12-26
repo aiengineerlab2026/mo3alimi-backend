@@ -1,5 +1,5 @@
 import { audienceOverride, audienceSettings } from './audience.js';
-import { DIAGRAM_KINDS, diagramCueSchema, diagramFocusSchema, sectionDiagramSchema } from './diagrams.js';
+import { DIAGRAM_KINDS, diagramCueSchema, diagramFocusSchema, lessonDiagramSchema } from './diagrams.js';
 import { DOC_KINDS } from './references.js';
 import { z } from 'zod';
 
@@ -59,7 +59,7 @@ export const ACCENTS = { ar: ['ar-XA', 'ar-EG'], en: ['en-US', 'en-GB', 'en-IN',
 const narrationAccent = z.enum(['', ...ACCENTS.ar, ...ACCENTS.en]);
 
 export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
-export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional() });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional(), visibility: z.enum(['private', 'public']).optional(), profileVisible: z.boolean().optional() });
 export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
 /** general = no documents; the other two ground generation in the selected document ranges. */
@@ -71,19 +71,19 @@ export const referenceInput = z
 const referenceList = z
   .array(referenceInput)
   .max(20)
-  .refine((refs) => new Set(refs.map((r) => r.documentId)).size === refs.length, { error: 'Each document can be used once per section' });
+  .refine((refs) => new Set(refs.map((r) => r.documentId)).size === refs.length, { error: 'Each document can be used once per lesson' });
 export const putReferencesBody = z.object({ references: referenceList, sourceMode: z.enum(SOURCE_MODES).optional() });
 
 // '' inherits the course audience; otherwise a real description.
-const sectionAudience = text(500).refine((s) => s === '' || s.length >= 3, { error: 'Describe the audience in at least 3 characters, or leave it empty to use the course audience' });
-/** Extra AI questions a learner may ask in a section, not counting CHECK / scored answers. */
+const lessonAudience = text(500).refine((s) => s === '' || s.length >= 3, { error: 'Describe the audience in at least 3 characters, or leave it empty to use the course audience' });
+/** Extra AI questions a learner may ask in a lesson, not counting CHECK / scored answers. */
 export const ASK_LIMIT_DEFAULT = 20;
 export const ASK_LIMIT_MAX = 100;
 const askLimitField = z.number().int().min(0).max(ASK_LIMIT_MAX);
 
-export const createSectionBody = z.object({
+export const createLessonBody = z.object({
   title: text(200).default(''),
-  targetAudience: sectionAudience.default(''),
+  targetAudience: lessonAudience.default(''),
   audienceOverride: audienceOverride.default({}),
   description: text(6000).default(''),
   /** Optional flowchart in teacher shorthand (`Node: description` and `A -> B`). */
@@ -96,7 +96,7 @@ export const createSectionBody = z.object({
   sourceMode: z.enum(SOURCE_MODES).optional(),
   autoAssessment: z.boolean().default(false),
 });
-export const sectionAssistBody = z.object({
+export const lessonAssistBody = z.object({
   task: z.enum(['flow', 'story']),
   description: text(6000).default(''),
   documentIds: z.array(z.uuid()).max(10).default([]),
@@ -104,7 +104,7 @@ export const sectionAssistBody = z.object({
   /** Reviewed flow text, used when drafting the teaching story. */
   flowText: text(4000).default(''),
 });
-export const sectionAssistView = z.object({ text: z.string().max(4000) });
+export const lessonAssistView = z.object({ text: z.string().max(4000) });
 /** LLM draft of a teacher-reviewed flowchart (labels, not stored ids). */
 export const flowAssistSchema = z.object({
   title: z.string().min(1).max(120),
@@ -113,9 +113,9 @@ export const flowAssistSchema = z.object({
   edges: z.array(z.object({ from: z.string().min(1).max(80), to: z.string().min(1).max(80), label: z.string().max(60).default('') })).max(32).default([]),
 });
 export const storyAssistSchema = z.object({ story: z.string().min(40).max(4000) });
-export const updateSectionBody = z.object({
+export const updateLessonBody = z.object({
   title: text(200).optional(),
-  targetAudience: sectionAudience.optional(),
+  targetAudience: lessonAudience.optional(),
   audienceOverride: audienceOverride.optional(),
   description: text(6000).optional(),
   summary: text(2000).optional(),
@@ -192,6 +192,10 @@ export const updatePartBody = z.preprocess(asPartRecord, z.object({ type: z.enum
 
 export const courseView = z.object({
   id: z.uuid(),
+  // The caller's standing (list and detail): owner, editor or assigned teacher.
+  access: z.enum(['owner', 'editor', 'teacher', 'viewer']).optional(),
+  /** Display name of whose recorded voice narrates the course (owner, else an editor); null = a server voice. */
+  narrator: z.string().nullable().optional(),
   title: z.string(),
   language: lang,
   description: z.string(),
@@ -199,7 +203,10 @@ export const courseView = z.object({
   narrationVoice: z.string(),
   narrationAccent: z.string(),
   status: z.string(),
-  sectionCount: z.number().int(),
+  visibility: z.enum(['private', 'public']),
+  profileVisible: z.boolean(),
+  sourceCourseId: z.uuid().nullable(),
+  lessonCount: z.number().int(),
   /** When the logo last changed (cache key), or null when the course has none yet. */
   logoAt: z.string().nullable(),
   bannerAt: z.string().nullable(),
@@ -209,7 +216,7 @@ export const courseView = z.object({
 
 export const courseImageView = z.object({ at: z.string() });
 
-export const sectionView = z.object({
+export const lessonView = z.object({
   id: z.uuid(),
   courseId: z.uuid(),
   position: z.number().int(),
@@ -238,13 +245,13 @@ export const sectionView = z.object({
 /** A reference page or image shown while a part is narrated. */
 export const partVisual = z.object({ documentId: z.uuid(), unit: z.number().int().min(1), kind: z.enum(DOC_KINDS), caption: z.string().max(200) });
 const storedVisuals = z.array(partVisual).max(4).default([]); // drafts and parts from before visuals read as none
-/** Read view: the file name is filled in by the server from the section's references. */
+/** Read view: the file name is filled in by the server from the lesson's references. */
 const visualView = partVisual.extend({ fileName: z.string().optional() });
 
 /** Teacher view: includes the private grading fields. Student views (later) must use a separate schema without them. */
 export const teacherPartView = z.object({
   id: z.uuid(),
-  sectionId: z.uuid(),
+  lessonId: z.uuid(),
   position: z.number().int(),
   /** Stable across drafts, reordering and regeneration; part videos attach to it. */
   partKey: z.string(),
@@ -330,7 +337,7 @@ const genPart = z.object({
   diagramFocus: diagramFocusSchema
     .nullable()
     .default(null)
-    .describe('When this part explains elements of a shared section diagram: that diagram\'s id, the nodes/edges it explains, and "cues" (one per narration segment, in reading order, each with an exact "quote" from "content" where those elements start being explained). Null when no diagram element is explained in this part: never attach a diagram just to have one.'),
+    .describe('When this part explains elements of a shared lesson diagram: that diagram\'s id, the nodes/edges it explains, and "cues" (one per narration segment, in reading order, each with an exact "quote" from "content" where those elements start being explained). Null when no diagram element is explained in this part: never attach a diagram just to have one.'),
 });
 
 const NULL_PART_KEYS = ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback'] as const;
@@ -340,7 +347,7 @@ function letterId(i: number) {
 }
 
 /** Fills omitted nulls and turns `"A"` / `"1."` option ids into the stored form. */
-export function normalizeSectionPlan(raw: unknown): unknown {
+export function normalizeLessonPlan(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const o = { ...(raw as Record<string, unknown>) };
   if (o.diagrams == null) o.diagrams = [];
@@ -378,8 +385,8 @@ export function normalizeSectionPlan(raw: unknown): unknown {
   return o;
 }
 
-export const sectionPlanSchema = z.preprocess(
-  normalizeSectionPlan,
+export const lessonPlanSchema = z.preprocess(
+  normalizeLessonPlan,
   z
     .object({
       title: z.string().min(1).max(200),
@@ -387,7 +394,7 @@ export const sectionPlanSchema = z.preprocess(
       objectives: z.array(z.string().min(1).max(300)).min(1).max(8),
       durationMinutes: z.number().int().min(5).max(240),
       parts: z.array(genPart).min(3).max(20),
-      diagrams: z.array(sectionDiagramSchema).max(6).default([]),
+      diagrams: z.array(lessonDiagramSchema).max(6).default([]),
       suggestedAssessments: z.array(z.string().max(500)).max(6),
     })
     .superRefine((plan, ctx) => {
@@ -406,7 +413,7 @@ export const sectionPlanSchema = z.preprocess(
       });
     }),
 );
-export type SectionPlan = z.output<typeof sectionPlanSchema>;
+export type LessonPlan = z.output<typeof lessonPlanSchema>;
 
 /** A part's stable key (see teaching_parts.part_key). Server-normalised: missing or duplicate keys get new ones. */
 export const partKey = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
@@ -415,7 +422,7 @@ export const partImageBody = z.object({ partKey, source: z.enum(['draft', 'saved
 export const partImageView = z.object({ visual: visualView });
 
 /** A generated plan awaiting review (teacher-only). Citations are already resolved to source labels. */
-export const sectionDraftView = z.object({
+export const lessonDraftView = z.object({
   title: z.string(),
   summary: z.string(),
   objectives: z.array(z.string()),
@@ -424,13 +431,13 @@ export const sectionDraftView = z.object({
   // Drafts stored before attachmentRequired existed read as false.
   // Drafts stored before the tutor redesign read with no adaptation links and no storyline.
   parts: z.array(genPart.extend({ key: partKey.optional(), attachmentRequired: z.boolean().default(false), visuals: z.array(visualView).max(4).default([]), usesAnswers: z.array(z.number().int()).max(4).default([]), diagramFocus: diagramFocusSchema.nullable().default(null), material: partMaterial.default(null) })),
-  diagrams: z.array(sectionDiagramSchema).max(6).default([]),
+  diagrams: z.array(lessonDiagramSchema).max(6).default([]),
   storyline: z.string().default(''),
   contextWarning: z.string().nullable(),
   // File names of references marked "show during explanation" that no part uses.
   unusedVisuals: z.array(z.string()).default([]),
 });
-export type SectionDraft = z.output<typeof sectionDraftView>;
+export type LessonDraft = z.output<typeof lessonDraftView>;
 
 const editPart = genPart.extend({
   key: partKey.optional(),
@@ -445,8 +452,8 @@ const editPart = genPart.extend({
 
 /** Teacher edits to an existing draft; empty optional fields are normalised to null. */
 export const putDraftBody = z.preprocess(
-  normalizeSectionPlan,
-  sectionDraftView.extend({
+  normalizeLessonPlan,
+  lessonDraftView.extend({
     suggestedAssessments: z.array(z.string().max(500)).max(6).default([]),
     parts: z.array(editPart).min(1).max(20),
   }),
@@ -456,7 +463,7 @@ export const putDraftBody = z.preprocess(
 
 /** Step 1: the teaching storyline every part follows. */
 export const storylineSchema = z.object({
-  scenario: z.string().min(1).max(1500).describe('The relatable problem or practical scenario that carries the whole section.'),
+  scenario: z.string().min(1).max(1500).describe('The relatable problem or practical scenario that carries the whole lesson.'),
   beats: z
     .array(z.object({ goal: z.string().min(1).max(300), why: z.string().max(300).describe('Why the learner needs this beat at this point.') }))
     .min(3)

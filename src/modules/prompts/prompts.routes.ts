@@ -4,7 +4,7 @@ import { requireUser } from '../../shared/http/access.js';
 import { promptId, promptListView } from './prompts.schemas.js';
 import type { PromptsService } from './prompts.service.js';
 
-const signedIn = { access: { roles: ['student', 'teacher', 'admin'] as const } };
+const signedIn = { access: { roles: ['student', 'teacher', 'admin', 'organization'] as const } };
 
 export const promptsRoutes: FastifyPluginAsyncZod<{ prompts: PromptsService }> = async (app, { prompts }) => {
   app.get(

@@ -29,6 +29,12 @@ const schema = z
     SUPABASE_SECRET_KEY: z.string().default(''),
     MEDIA_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('part-videos'),
     MEDIA_LOCAL_DIR: z.string().default('.data/media'),
+    // Narration clips in Cloudflare R2 (S3 API). All four empty = clips stay in the database.
+    // Server-only credentials: never sent to the browser, logs or prompts.
+    R2_ENDPOINT: z.union([z.url({ protocol: /^https$/ }), z.literal('')]).default(''),
+    R2_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('speeches'),
+    R2_ACCESS_KEY_ID: z.string().default(''),
+    R2_SECRET_ACCESS_KEY: z.string().default(''),
     MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(2048).default(500),
     // Supabase: use the direct connection (IPv6) or the shared pooler in *session* mode (port 5432, IPv4).
     DATABASE_URL: z.string().default('postgres://mo3alimi:mo3alimi_dev_only@127.0.0.1:5433/mo3alimi'),
@@ -51,7 +57,7 @@ const schema = z
     OPENAI_API_KEY: z.string().default(''),
     OPENAI_MODEL: z.string().default(''),
     AI_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
-    // Background jobs (section generation): long structured outputs. Interactive calls keep AI_TIMEOUT_MS.
+    // Background jobs (lesson generation): long structured outputs. Interactive calls keep AI_TIMEOUT_MS.
     AI_JOB_TIMEOUT_MS: z.coerce.number().int().positive().default(180_000),
     AI_DAILY_TOKENS_PER_USER: z.coerce.number().int().positive().default(300_000),
     // Optional USD prices per 1M tokens for cost estimates, e.g. "gemini-flash:0.3:2.5,gpt-sol:1.25:10".

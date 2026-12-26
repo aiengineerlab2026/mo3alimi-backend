@@ -1,8 +1,8 @@
-import { and, count, desc, eq, ilike, lt, or, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, ilike, inArray, lt, or, type SQL } from 'drizzle-orm';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { Db } from '../../db/client.js';
-import { auditLogs, conversations, sessions, users } from '../../db/schema.js';
+import { auditLogs, conversations, courses, courseStaff, organizationTeachers, sessions, users } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { requireUser } from '../../shared/http/access.js';
 import { AppError, must } from '../../shared/http/errors.js';
@@ -28,7 +28,7 @@ const userView = z.object({
   username: z.string(),
   email: z.string().nullable(),
   displayName: z.string(),
-  role: z.enum(['admin', 'teacher', 'student']),
+  role: z.enum(['admin', 'teacher', 'student', 'organization']),
   disabled: z.boolean(),
   createdAt: z.date(),
   lastLoginAt: z.date().nullable(),
@@ -51,7 +51,7 @@ export const adminRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService }> = asy
       config: admin,
       schema: {
         tags: ['admin'],
-        querystring: z.object({ q: z.string().trim().max(100).optional(), role: z.enum(['admin', 'teacher', 'student']).optional(), limit: z.coerce.number().int().min(1).max(100).default(50) }),
+        querystring: z.object({ q: z.string().trim().max(100).optional(), role: z.enum(['admin', 'teacher', 'student', 'organization']).optional(), limit: z.coerce.number().int().min(1).max(100).default(50) }),
         response: { 200: z.object({ items: z.array(userView) }) },
       },
     },
@@ -75,7 +75,7 @@ export const adminRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService }> = asy
       schema: {
         tags: ['admin'],
         params: z.object({ id: z.uuid() }),
-        body: z.object({ disabled: z.boolean().optional(), role: z.enum(['teacher', 'student']).optional() }).refine((b) => b.disabled !== undefined || b.role !== undefined),
+        body: z.object({ disabled: z.boolean().optional(), role: z.enum(['teacher', 'student', 'organization']).optional() }).refine((b) => b.disabled !== undefined || b.role !== undefined),
         response: { 200: userView },
       },
     },
@@ -85,7 +85,23 @@ export const adminRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService }> = asy
       const [target] = await db.select().from(users).where(eq(users.id, req.params.id)).limit(1);
       if (!target) throw new AppError(404, 'NOT_FOUND', 'Resource not found');
       if (target.role === 'admin') throw new AppError(403, 'FORBIDDEN', 'Administrator accounts are managed by provisioning');
-      const [updated] = await db.update(users).set(req.body).where(eq(users.id, target.id)).returning();
+      const [updated] = await db.transaction(async (tx) => {
+        const row = await tx.update(users).set(req.body).where(eq(users.id, target.id)).returning();
+        if (req.body.role && req.body.role !== target.role) {
+          // A role change ends what the old role carried: an organization's teacher links (and the assignments on its
+          // courses); a teacher's organization links and course assignments. Sessions end so the new role applies at once.
+          if (target.role === 'organization') {
+            await tx.delete(courseStaff).where(inArray(courseStaff.courseId, tx.select({ id: courses.id }).from(courses).where(eq(courses.ownerId, target.id))));
+            await tx.delete(organizationTeachers).where(eq(organizationTeachers.organizationId, target.id));
+          }
+          if (target.role === 'teacher') {
+            await tx.delete(courseStaff).where(eq(courseStaff.userId, target.id));
+            await tx.delete(organizationTeachers).where(eq(organizationTeachers.teacherId, target.id));
+          }
+          await tx.delete(sessions).where(eq(sessions.userId, target.id));
+        }
+        return row;
+      });
       if (req.body.disabled) await db.delete(sessions).where(eq(sessions.userId, target.id));
       await audit(db, { actorId: actor.id, action: 'admin.user_updated', targetType: 'user', targetId: target.id, metadata: { ...req.body }, ip: req.ip });
       return must(updated);

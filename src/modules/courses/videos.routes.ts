@@ -6,7 +6,9 @@ import type { CoursesService } from './courses.service.js';
 import { partKey } from './courses.schemas.js';
 import type { VideosService } from './videos.service.js';
 
-const teacher = { access: { roles: ['teacher'] as const } };
+const teacher = { access: { roles: ['teacher', 'admin', 'organization'] as const } };
+// Playback for members too; the service allows only the owner and members (else 404).
+const learner = { access: { roles: ['admin', 'teacher', 'student', 'organization'] as const } };
 const tags = ['videos'];
 const idParam = z.object({ id: z.uuid() });
 const MAX_CAPTIONS_BYTES = 512 * 1024;
@@ -43,12 +45,12 @@ export const videosRoutes: FastifyPluginAsyncZod<{ videos: VideosService; course
     done(null, body);
   });
 
-  app.get('/sections/:id/videos', { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ items: z.array(videoView) }) } } }, async (req) => ({
+  app.get('/lessons/:id/videos', { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ items: z.array(videoView) }) } } }, async (req) => ({
     items: await videos.list(requireUser(req), req.params.id),
   }));
 
   app.post(
-    '/sections/:id/videos',
+    '/lessons/:id/videos',
     {
       config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } },
       schema: {
@@ -111,7 +113,7 @@ export const videosRoutes: FastifyPluginAsyncZod<{ videos: VideosService; course
   // Streamed with byte ranges so <video> can seek; locked down like reference images (exact type, nosniff, sandbox).
   app.get(
     '/videos/:id/stream',
-    { config: { ...teacher, rateLimit: { max: 600, timeWindow: '1 minute' } }, schema: { tags, params: idParam, response: { 200: z.any().describe('video/mp4 | video/webm'), 206: z.any() } } },
+    { config: { ...learner, rateLimit: { max: 600, timeWindow: '1 minute' } }, schema: { tags, params: idParam, response: { 200: z.any().describe('video/mp4 | video/webm'), 206: z.any() } } },
     async (req, reply) => {
       const range = parseRange(req.headers.range);
       const out = await videos.stream(requireUser(req), req.params.id, range);
@@ -127,7 +129,7 @@ export const videosRoutes: FastifyPluginAsyncZod<{ videos: VideosService; course
     },
   );
 
-  app.get('/videos/:id/captions', { config: teacher, schema: { tags, params: idParam, response: { 200: z.string() } } }, async (req, reply) => {
+  app.get('/videos/:id/captions', { config: learner, schema: { tags, params: idParam, response: { 200: z.string() } } }, async (req, reply) => {
     const vtt = await videos.captions(requireUser(req), req.params.id);
     return reply.type('text/vtt; charset=utf-8').header('x-content-type-options', 'nosniff').header('cache-control', 'private, no-store').send(vtt);
   });

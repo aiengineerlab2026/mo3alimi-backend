@@ -1,4 +1,4 @@
-import { slugId, type SectionDiagram } from './diagrams.js';
+import { slugId, type LessonDiagram } from './diagrams.js';
 
 const ARROW = /\s*(?:->|→|⇒|-->)\s*/;
 const NAME_REST = /^(.+?)\s*[:：—–]\s+(.+)$/;
@@ -22,7 +22,7 @@ function keyOf(name: string) {
  *   Query -> Retriever: asks
  * Nodes need a one-line description. `->` (or →) is an edge.
  */
-export function parseFlowText(raw: string, title = 'Section flow'): SectionDiagram | null {
+export function parseFlowText(raw: string, title = 'Lesson flow'): LessonDiagram | null {
   const lines = raw
     .replace(/\r\n?/g, '\n')
     .split('\n')
@@ -85,7 +85,7 @@ export function parseFlowText(raw: string, title = 'Section flow'): SectionDiagr
   return {
     id: 'flow',
     kind: 'flowchart',
-    title: title.slice(0, 120) || 'Section flow',
+    title: title.slice(0, 120) || 'Lesson flow',
     nodes: mapped,
     edges,
     series: [],
@@ -94,13 +94,13 @@ export function parseFlowText(raw: string, title = 'Section flow'): SectionDiagr
   };
 }
 
-export function formatFlowText(d: SectionDiagram): string {
+export function formatFlowText(d: LessonDiagram): string {
   const label = (id: string) => d.nodes.find((n) => n.id === id)?.label ?? id;
   const nodes = d.nodes.map((n) => (n.description ? `${n.label}: ${n.description}` : n.label));
   const edges = d.edges.map((e) => (e.label ? `${label(e.from)} -> ${label(e.to)}: ${e.label}` : `${label(e.from)} -> ${label(e.to)}`));
   return [...nodes, ...edges].join('\n');
 }
 
-export function missingFlowDescriptions(d: SectionDiagram) {
+export function missingFlowDescriptions(d: LessonDiagram) {
   return d.nodes.filter((n) => !n.description.trim()).map((n) => n.label);
 }

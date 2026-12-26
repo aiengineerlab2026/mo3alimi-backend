@@ -1,0 +1,219 @@
+import { and, asc, count, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import type { Db } from '../../db/client.js';
+import { classCourses, classes, classStudents, courseMembers, courses, courseLessons, courseStaff, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, organizationTeachers, teachingParts, users } from '../../db/schema.js';
+import type { AuthUser } from '../../shared/http/access.js';
+import { discoverable } from '../courses/course-access.js';
+import { neutralizeCatalog } from './teacher-catalog.js';
+import { courseProgress, type ProgressFact } from './progress-blocks.js';
+
+const MAX_COURSES = 60;
+const MAX_PEOPLE = 100;
+
+const field = (s: string, max: number) => {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return neutralizeCatalog(t.length <= max ? t : `${t.slice(0, max)}…`);
+};
+const PUBLISHER: Record<string, string> = { admin: 'platform admin', organization: 'organization', teacher: 'teacher' };
+
+/**
+ * What the assistant may know about the platform around this user, retrieved by SQL scoped to the caller:
+ * published courses they may discover (with publishers), their organization links, and a student's own progress. Only adults (teachers, organizations) are
+ * named; learners appear only in <students> under tags. No ids, emails or usernames.
+ * ponytail: exact scoped SQL with caps instead of vector search; a directory is structured data, embeddings add
+ * nothing until it outgrows the caps.
+ */
+export async function loadPlatformContext(db: Db, user: Pick<AuthUser, 'id' | 'role'>, progress: ProgressFact[] = []): Promise<string> {
+  const lines: string[] = [];
+
+  // Published courses this role may discover: the same rule as Explore.
+  const published = await db
+    .select({ id: courses.id, title: courses.title, language: courses.language, description: courses.description, owner: users.displayName, ownerRole: users.role })
+    .from(courses)
+    .innerJoin(users, eq(users.id, courses.ownerId))
+    .where(and(discoverable(user.role), ne(courses.ownerId, user.id)))
+    .orderBy(desc(courses.updatedAt))
+    .limit(MAX_COURSES);
+  const learners = published.length
+    ? await db.select({ courseId: courseMembers.courseId, n: count() }).from(courseMembers).where(inArray(courseMembers.courseId, published.map((c) => c.id))).groupBy(courseMembers.courseId)
+    : [];
+  lines.push(`${user.role === 'organization' ? 'Published courses you may preview and duplicate' : 'Published courses on the platform'} (${published.length}${published.length === MAX_COURSES ? '+' : ''}):`);
+  if (!published.length) lines.push('  (none)');
+  for (const c of published) {
+    const who = `${field(c.owner, 60)} (${PUBLISHER[c.ownerRole] ?? 'publisher'})`;
+    const n = learners.find((l) => l.courseId === c.id)?.n ?? 0;
+    lines.push(`  - ${field(c.title, 120) || 'Untitled course'} (${field(c.language, 8)}) by ${who}, ${n} learner(s)${c.description ? `: ${field(c.description, 140)}` : ''}`);
+  }
+
+  if (user.role === 'organization') {
+    const [me] = await db.select({ name: users.displayName }).from(users).where(eq(users.id, user.id)).limit(1);
+    const teachers = await db
+      .select({ id: users.id, name: users.displayName, status: organizationTeachers.status })
+      .from(organizationTeachers)
+      .innerJoin(users, eq(users.id, organizationTeachers.teacherId))
+      .where(eq(organizationTeachers.organizationId, user.id))
+      .orderBy(asc(users.displayName))
+      .limit(MAX_PEOPLE);
+    // Only this organization's own courses: what each of its teachers was assigned.
+    const staff = teachers.length
+      ? await db
+          .select({ userId: courseStaff.userId, role: courseStaff.role, title: courses.title })
+          .from(courseStaff)
+          .innerJoin(courses, eq(courses.id, courseStaff.courseId))
+          .where(and(eq(courses.ownerId, user.id), inArray(courseStaff.userId, teachers.map((t) => t.id))))
+      : [];
+    lines.push(`Your organization: ${field(me?.name ?? '', 80)}`, 'Teachers linked to your organization:');
+    if (!teachers.length) lines.push('  (none yet)');
+    for (const t of teachers) {
+      const mine = staff.filter((s) => s.userId === t.id).map((s) => `${field(s.title, 80)} (${s.role})`);
+      lines.push(`  - ${field(t.name, 60)}${t.status === 'pending' ? ' (invitation pending)' : ''}: ${mine.length ? mine.join(', ') : 'no courses assigned'}`);
+    }
+  } else if (user.role === 'teacher') {
+    const organizations = await db
+      .select({ name: users.displayName, status: organizationTeachers.status })
+      .from(organizationTeachers)
+      .innerJoin(users, eq(users.id, organizationTeachers.organizationId))
+      .where(eq(organizationTeachers.teacherId, user.id))
+      .limit(MAX_PEOPLE);
+    lines.push('Your organizations:');
+    if (!organizations.length) lines.push('  (none)');
+    for (const s of organizations) lines.push(`  - ${field(s.name, 80)}${s.status === 'pending' ? ' (invitation pending)' : ''}`);
+  } else if (user.role === 'student') {
+    lines.push(...(await learnerLines(db, user.id, progress)));
+  } else {
+    // admin
+    const organizations = await db
+      .select({ name: users.displayName, teachers: sql<number>`(select count(*)::int from ${organizationTeachers} where ${organizationTeachers.organizationId} = ${users.id} and ${organizationTeachers.status} = 'active')` })
+      .from(users)
+      .where(and(eq(users.role, 'organization'), eq(users.disabled, false)))
+      .orderBy(asc(users.displayName))
+      .limit(MAX_PEOPLE);
+    const totals = await db.select({ role: users.role, n: count() }).from(users).where(eq(users.disabled, false)).groupBy(users.role);
+    lines.push(`Accounts: ${totals.map((t) => `${t.n} ${t.role}(s)`).join(', ') || 'none'}`, 'Organizations:');
+    if (!organizations.length) lines.push('  (none)');
+    for (const s of organizations) lines.push(`  - ${field(s.name, 80)}: ${s.teachers} teacher(s)`);
+  }
+  return `<platform>\n${lines.join('\n')}\n</platform>`;
+}
+
+const MAX_EXERCISES = 40;
+const pct = (n: number | null) => `${Math.round((n ?? 0) * 100)}%`;
+
+/**
+ * A learner's own records, every query scoped to their id: courses (with publisher) and progress, organizations and
+ * classes, tutor notes, and exercises/tests. Open exercises show no questions; finished ones show only the missed
+ * questions with the learner's answer and the feedback they already saw. Answer keys and rubrics are never read.
+ */
+async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): Promise<string[]> {
+  const lines: string[] = [];
+  const mine = await db
+    .select({ courseId: courses.id, title: courses.title, owner: users.displayName, ownerRole: users.role, viaClass: courseMembers.classId, sessionId: learningSessions.id, status: learningSessions.status, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex, memory: learningSessions.memory, updatedAt: learningSessions.updatedAt })
+    .from(courseMembers)
+    .innerJoin(courses, eq(courses.id, courseMembers.courseId))
+    .innerJoin(users, eq(users.id, courses.ownerId))
+    .leftJoin(learningSessions, and(eq(learningSessions.courseId, courses.id), eq(learningSessions.userId, userId), eq(learningSessions.kind, 'student')))
+    .where(eq(courseMembers.userId, userId))
+    .limit(MAX_COURSES);
+  const ids = [...new Set(mine.map((m) => m.courseId))];
+  const sessionIds = mine.flatMap((m) => (m.sessionId ? [m.sessionId] : []));
+  const [secs, results, myClasses, assigned] = await Promise.all([
+    // Part counts by join + group (a correlated subquery here would resolve an unqualified "id" to the part's own id).
+    ids.length
+      ? db
+          .select({ id: courseLessons.id, courseId: courseLessons.courseId, title: courseLessons.title, parts: count(teachingParts.id) })
+          .from(courseLessons)
+          .leftJoin(teachingParts, eq(teachingParts.lessonId, courseLessons.id))
+          .where(inArray(courseLessons.courseId, ids))
+          .groupBy(courseLessons.id)
+          .orderBy(asc(courseLessons.position))
+      : [],
+    sessionIds.length ? db.select({ sessionId: learningResults.sessionId, lessonId: learningResults.lessonId, partIndex: learningResults.partIndex, partTitle: learningResults.partTitle, comprehension: learningResults.comprehension, skipped: learningResults.skipped }).from(learningResults).where(inArray(learningResults.sessionId, sessionIds)) : [],
+    db
+      .select({ id: classes.id, name: classes.name, organization: users.displayName, status: classStudents.status })
+      .from(classStudents)
+      .innerJoin(classes, eq(classes.id, classStudents.classId))
+      .innerJoin(users, eq(users.id, classes.organizationId))
+      .where(eq(classStudents.studentId, userId))
+      .orderBy(asc(users.displayName), asc(classes.name))
+      .limit(MAX_PEOPLE),
+    db
+      .select({ classId: classCourses.classId, title: courses.title })
+      .from(classCourses)
+      .innerJoin(classStudents, and(eq(classStudents.classId, classCourses.classId), eq(classStudents.studentId, userId)))
+      .innerJoin(courses, eq(courses.id, classCourses.courseId)),
+  ]);
+
+  // The part each learner is on, by name, so the assistant can say "part 3 "Title"" and not a bare number.
+  const currentLessons = mine.flatMap((m) => (m.lessonId ? [m.lessonId] : []));
+  const partRows = currentLessons.length ? await db.select({ lessonId: teachingParts.lessonId, position: teachingParts.position, title: teachingParts.title }).from(teachingParts).where(inArray(teachingParts.lessonId, currentLessons)).orderBy(asc(teachingParts.position)) : [];
+  const partName = (lessonId: string | null, index: number) => {
+    const t = partRows.filter((r) => r.lessonId === lessonId)[index]?.title;
+    return `part ${index + 1}${t ? ` "${field(t, 80)}"` : ''}`;
+  };
+
+  lines.push('Your organizations and classes:');
+  if (!myClasses.length) lines.push('  (none)');
+  for (const org of [...new Set(myClasses.map((c) => c.organization))]) {
+    const inOrg = myClasses.filter((c) => c.organization === org);
+    lines.push(`  - ${field(org, 80)} (organization)`);
+    for (const c of inOrg) {
+      const titles = assigned.filter((a) => a.classId === c.id).map((a) => `"${field(a.title, 80)}"`);
+      lines.push(`    - class "${field(c.name, 80)}"${c.status === 'pending' ? ' (invitation pending: accept it on your home page or in My classes to get its courses)' : ''}; courses: ${titles.length ? titles.join(', ') : 'none yet'}`);
+    }
+  }
+
+  lines.push('Your courses and progress:');
+  if (!ids.length) lines.push('  (not enrolled in any course yet)');
+  for (const id of ids) {
+    const m = mine.find((x) => x.courseId === id && x.sessionId) ?? mine.find((x) => x.courseId === id);
+    if (!m) continue;
+    const inCourse = secs.filter((x) => x.courseId === id);
+    const at = inCourse.findIndex((x) => x.id === m.lessonId);
+    const state = !m.sessionId ? 'not started' : m.status === 'finished' ? 'finished' : `on lesson ${at + 1} of ${inCourse.length} "${field(inCourse[at]?.title ?? '', 80)}", ${partName(m.lessonId, m.partIndex ?? 0)}, last active ${m.updatedAt?.toISOString().slice(0, 10) ?? ''}`;
+    const done = results.filter((r) => r.sessionId === m.sessionId);
+    const hard = done.filter((r) => r.comprehension === 'confused' || r.comprehension === 'incorrect' || r.comprehension === 'partial').slice(0, 5);
+    const by = `${field(m.owner, 60)} (${PUBLISHER[m.ownerRole] ?? 'publisher'})`;
+    const { percent, done: partsDone, total } = courseProgress(inCourse, m.sessionId && m.lessonId ? { lessonId: m.lessonId, partIndex: m.partIndex ?? 0, status: m.status ?? 'active' } : null);
+    progress.push({ course: m.title.slice(0, 160), percent, done: partsDone, total });
+    lines.push(
+      `  - ${field(m.title, 120)} by ${by}${m.viaClass ? ', through your class' : ''}: progress ${percent}% (${partsDone} of ${total} parts done); ${state}${done.length ? `; ${done.length} parts done, ${done.filter((r) => r.comprehension === 'understood').length} understood, ${done.filter((r) => r.skipped).length} skipped` : ''}${hard.length ? `; review: ${hard.map((r) => `lesson ${inCourse.findIndex((x) => x.id === r.lessonId) + 1} part ${r.partIndex + 1} "${field(r.partTitle, 60)}"`).join(', ')}` : ''}`,
+    );
+    const miscon = (Array.isArray(m.memory?.misconceptions) ? m.memory.misconceptions : []).filter((x): x is string => typeof x === 'string').slice(-3);
+    if (miscon.length) lines.push(`    tutor notes: ${miscon.map((x) => field(x, 100)).join('; ')}`);
+  }
+
+  const ex = await db
+    .select({ id: exerciseAssignments.id, title: exercises.title, course: courses.title, status: exerciseAssignments.status, score: exerciseAssignments.score, answered: exerciseAssignments.currentIndex, completedAt: exerciseAssignments.completedAt, assignedAt: exerciseAssignments.createdAt, total: sql<number>`(select count(*)::int from ${exerciseQuestions} q where q.exercise_id = ${exercises.id})` })
+    .from(exerciseAssignments)
+    .innerJoin(exercises, eq(exercises.id, exerciseAssignments.exerciseId))
+    .innerJoin(courses, eq(courses.id, exercises.courseId))
+    .where(eq(exerciseAssignments.studentId, userId))
+    .orderBy(desc(exerciseAssignments.createdAt))
+    .limit(MAX_EXERCISES);
+  const finished = ex.filter((r) => r.status === 'completed');
+  // Only what the learner already saw after answering: their answer, its score and feedback (no answer key columns).
+  const missed = finished.length
+    ? await db
+        .select({ assignmentId: exerciseAnswers.assignmentId, position: exerciseAnswers.position, answer: exerciseAnswers.answer, skipped: exerciseAnswers.skipped, feedback: exerciseAnswers.feedback, prompt: exerciseQuestions.prompt, options: exerciseQuestions.options })
+        .from(exerciseAnswers)
+        .innerJoin(exerciseAssignments, eq(exerciseAssignments.id, exerciseAnswers.assignmentId))
+        .innerJoin(exerciseQuestions, and(eq(exerciseQuestions.exerciseId, exerciseAssignments.exerciseId), eq(exerciseQuestions.position, exerciseAnswers.position)))
+        .where(and(eq(exerciseAssignments.studentId, userId), inArray(exerciseAnswers.assignmentId, finished.map((r) => r.id)), sql`${exerciseAnswers.score} < 0.5`))
+        .orderBy(asc(exerciseAnswers.position))
+        .limit(200)
+    : [];
+  lines.push(`Your exercises and tests${finished.length ? ` (average ${pct(finished.reduce((n, r) => n + (r.score ?? 0), 0) / finished.length)} over ${finished.length} finished)` : ''}:`);
+  if (!ex.length) lines.push('  (none assigned yet)');
+  for (const r of ex) {
+    const head = `  - "${field(r.title, 100) || 'Exercise'}" in "${field(r.course, 80)}", ${r.total} questions, assigned ${r.assignedAt.toISOString().slice(0, 10)}`;
+    if (r.status !== 'completed') {
+      lines.push(`${head}: open, ${r.status === 'assigned' ? 'not started' : `${r.answered}/${r.total} answered`} (do not solve it)`);
+      continue;
+    }
+    lines.push(`${head}: finished ${r.completedAt?.toISOString().slice(0, 10) ?? ''}, score ${pct(r.score)}`);
+    for (const a of missed.filter((x) => x.assignmentId === r.id).slice(0, 5)) {
+      const chosen = a.options?.find((o) => o.id === a.answer)?.text ?? a.answer ?? '';
+      lines.push(`    missed Q${a.position + 1} "${field(a.prompt, 90)}": ${a.skipped ? 'skipped' : `answered «${field(chosen, 80)}»`}${a.feedback ? `; feedback: ${field(a.feedback, 160)}` : ''}`);
+    }
+  }
+  return lines;
+}

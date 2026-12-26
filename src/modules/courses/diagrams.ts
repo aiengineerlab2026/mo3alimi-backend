@@ -72,7 +72,7 @@ export const chartSeriesSchema = z.object({
 });
 
 /** LLM and stored shape. Invalid charts/edges are dropped in bindDiagrams, not here, so a bad diagram cannot fail the whole lesson. */
-export const sectionDiagramSchema = z.object({
+export const lessonDiagramSchema = z.object({
   id: z.string().min(1).max(40),
   kind: z.enum(DIAGRAM_KINDS),
   title: z.string().min(1).max(120),
@@ -82,7 +82,7 @@ export const sectionDiagramSchema = z.object({
   chartType: z.enum(CHART_TYPES).default('bar').describe('Charts only: bar to compare categories, line or area for change over an ordered axis (time, size), pie for parts of one whole.'),
   citedExcerpts: z.array(z.string().max(300)).max(10).default([]),
 });
-export type SectionDiagram = z.output<typeof sectionDiagramSchema>;
+export type LessonDiagram = z.output<typeof lessonDiagramSchema>;
 
 /**
  * One narration segment's highlight. The model anchors it with `quote` (an exact phrase from the part's content);
@@ -105,13 +105,13 @@ export const diagramFocusSchema = z.object({
 });
 export type DiagramFocus = z.output<typeof diagramFocusSchema>;
 
-export const putDiagramBody = sectionDiagramSchema.omit({ id: true });
+export const putDiagramBody = lessonDiagramSchema.omit({ id: true });
 
 function uniq(ids: string[]) {
   return [...new Set(ids)];
 }
 
-export function bindFocus(focus: DiagramFocus | null | undefined, diagrams: SectionDiagram[]): DiagramFocus | null {
+export function bindFocus(focus: DiagramFocus | null | undefined, diagrams: LessonDiagram[]): DiagramFocus | null {
   if (!focus) return null;
   const d = diagrams.find((x) => x.id === focus.diagramId);
   if (!d) return null;
@@ -163,7 +163,7 @@ export function anchorCues(focus: DiagramFocus | null | undefined, text: string)
   return { ...focus, cues };
 }
 
-export function bindCues(cues: DiagramCue[] | undefined, diagram: SectionDiagram | null): DiagramCue[] | undefined {
+export function bindCues(cues: DiagramCue[] | undefined, diagram: LessonDiagram | null): DiagramCue[] | undefined {
   if (!cues?.length || !diagram) return undefined;
   const nodeSet = new Set(diagram.nodes.map((n) => n.id));
   const edgeSet = new Set(diagram.edges.map((e) => e.id));
@@ -187,11 +187,11 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
   raw: unknown,
   parts: P[],
   opts: { cite?: (ids: string[]) => string[]; requireChartCitations?: boolean } = {},
-): { diagrams: SectionDiagram[]; parts: P[] } {
-  const parsed = z.array(sectionDiagramSchema).max(6).safeParse(Array.isArray(raw) ? raw.slice(0, 6) : []);
+): { diagrams: LessonDiagram[]; parts: P[] } {
+  const parsed = z.array(lessonDiagramSchema).max(6).safeParse(Array.isArray(raw) ? raw.slice(0, 6) : []);
   const incoming = parsed.success ? parsed.data : [];
   const used = new Set<string>();
-  const diagrams: SectionDiagram[] = [];
+  const diagrams: LessonDiagram[] = [];
   const idMap = new Map<string, string>();
   const nodeMaps = new Map<string, Map<string, string>>();
   const edgeMaps = new Map<string, Map<string, string>>();
@@ -296,7 +296,7 @@ export function bindDiagrams<P extends { diagramFocus?: DiagramFocus | null }>(
 type Focused = { diagramFocus?: DiagramFocus | null };
 
 /** Per node/flow diagram, the nodes no part explains (not in any part's focus or cues). Notes are annotations and exempt. */
-export function unmappedNodes(diagrams: readonly SectionDiagram[], parts: readonly Focused[]) {
+export function unmappedNodes(diagrams: readonly LessonDiagram[], parts: readonly Focused[]) {
   const used = new Map<string, Set<string>>();
   for (const f of parts.map((p) => p.diagramFocus)) {
     if (!f) continue;
@@ -311,7 +311,7 @@ export function unmappedNodes(diagrams: readonly SectionDiagram[], parts: readon
 }
 
 /** Drops nodes no part explains (and their edges); a diagram left with fewer than 2 nodes goes, and parts lose focus on it. */
-export function pruneUnmapped<P extends Focused>(diagrams: SectionDiagram[], parts: P[]): { diagrams: SectionDiagram[]; parts: P[] } {
+export function pruneUnmapped<P extends Focused>(diagrams: LessonDiagram[], parts: P[]): { diagrams: LessonDiagram[]; parts: P[] } {
   const gone = new Map(unmappedNodes(diagrams, parts).map((x) => [x.diagramId, new Set(x.nodes)]));
   if (!gone.size) return { diagrams, parts };
   const kept = diagrams.flatMap((d) => {
@@ -325,6 +325,6 @@ export function pruneUnmapped<P extends Focused>(diagrams: SectionDiagram[], par
   return { diagrams: kept, parts: parts.map((p) => ({ ...p, diagramFocus: bindFocus(p.diagramFocus, kept) })) };
 }
 
-export function readDiagrams(v: unknown): SectionDiagram[] {
+export function readDiagrams(v: unknown): LessonDiagram[] {
   return bindDiagrams(v, []).diagrams;
 }

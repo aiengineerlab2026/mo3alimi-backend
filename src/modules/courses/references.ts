@@ -5,7 +5,7 @@ import { AppError } from '../../shared/http/errors.js';
 
 /**
  * Reference-document ingestion: type detection by magic bytes, text extraction per unit
- * (PDF page, PPTX slide, DOCX heading section, TXT section), chunking and injection flagging.
+ * (PDF page, PPTX slide, DOCX heading lesson, TXT lesson), chunking and injection flagging.
  * Everything here treats the file as hostile: bounded sizes, no macros, no embedded objects
  * are ever opened, and extracted text is only ever used as delimited data in prompts.
  */
@@ -24,7 +24,7 @@ export const MAX_DOCUMENTS_PER_COURSE = 30;
 const MAX_UNZIPPED_BYTES = 120 * 1024 * 1024; // zip-bomb ceiling (declared sizes)
 const MAX_UNITS = 1000;
 const MAX_TOTAL_CHARS = 3_000_000;
-const SECTION_CHARS = 3000; // grouping size when a DOCX/TXT has no headings
+const LESSON_CHARS = 3000; // grouping size when a DOCX/TXT has no headings
 const LABEL_CHARS = 80;
 
 const invalid = (code: string, message: string) => new AppError(422, code, message);
@@ -63,7 +63,7 @@ export function imageKind(buf: Buffer): ImageKind | null {
 
 export interface Extracted {
   units: string[];
-  labels: string[] | null; // DOCX/TXT section titles; PDF/PPTX use numbers
+  labels: string[] | null; // DOCX/TXT lesson titles; PDF/PPTX use numbers
   flagged: boolean;
 }
 
@@ -73,13 +73,13 @@ export async function extractUnits(kind: Exclude<DocKind, ImageKind>, buf: Buffe
   if (kind === 'pdf') units = await pdfPages(buf);
   else if (kind === 'pptx') units = pptxSlides(buf);
   else {
-    const sections = kind === 'docx' ? docxSections(buf) : txtSections(buf);
-    units = sections.map((s) => s.text);
-    labels = sections.map((s) => s.label);
+    const lessons = kind === 'docx' ? docxLessons(buf) : txtLessons(buf);
+    units = lessons.map((s) => s.text);
+    labels = lessons.map((s) => s.label);
   }
   units = units.map((u) => u.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim());
   if (!units.some(Boolean)) throw invalid('NO_TEXT', 'No readable text was found (scanned documents are not supported yet)');
-  if (units.length > MAX_UNITS) throw invalid('FILE_TOO_LARGE', `Documents are limited to ${MAX_UNITS} pages, slides or sections`);
+  if (units.length > MAX_UNITS) throw invalid('FILE_TOO_LARGE', `Documents are limited to ${MAX_UNITS} pages, slides or lessons`);
   if (units.reduce((n, u) => n + u.length, 0) > MAX_TOTAL_CHARS) throw invalid('FILE_TOO_LARGE', 'This document has too much text');
   return { units, labels, flagged: units.some(looksLikeInjection) };
 }
@@ -135,7 +135,7 @@ const decodeXml = (s: string) =>
 const safeChar = (n: number) => (n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '');
 const attr = (tag: string, name: string) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];
 
-function docxSections(buf: Buffer) {
+function docxLessons(buf: Buffer) {
   const files = openOoxml(buf, 'wordprocessingml.document.main+xml', (n) => n === 'word/document.xml');
   const xml = files['word/document.xml'] ? strFromU8(files['word/document.xml']) : '';
   const blocks = (xml.match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? []).map((p) => {
@@ -143,7 +143,7 @@ function docxSections(buf: Buffer) {
     const style = /<w:pStyle w:val="([^"]*)"/.exec(p)?.[1] ?? '';
     return { text, heading: /<w:outlineLvl /.test(p) || /heading|title|^\d$/i.test(style) };
   });
-  return toSections(blocks);
+  return toLessons(blocks);
 }
 
 function pptxSlides(buf: Buffer) {
@@ -165,20 +165,20 @@ function pptxSlides(buf: Buffer) {
 
 /* ───── TXT ───── */
 
-function txtSections(buf: Buffer) {
+function txtLessons(buf: Buffer) {
   const text = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const blocks = text.split(/\n\s*\n/).map((b) => ({ text: b.trim(), heading: /^#{1,6}\s/.test(b.trim()) }));
-  return toSections(blocks.map((b) => ({ ...b, text: b.heading ? b.text.replace(/^#{1,6}\s+/, '') : b.text })));
+  return toLessons(blocks.map((b) => ({ ...b, text: b.heading ? b.text.replace(/^#{1,6}\s+/, '') : b.text })));
 }
 
-/** Splits at headings when there are any; otherwise groups paragraphs into ~SECTION_CHARS sections. */
-function toSections(blocks: { text: string; heading: boolean }[]) {
+/** Splits at headings when there are any; otherwise groups paragraphs into ~LESSON_CHARS lessons. */
+function toLessons(blocks: { text: string; heading: boolean }[]) {
   const out: { label: string; text: string }[] = [];
   const hasHeadings = blocks.some((b) => b.heading && b.text);
   for (const b of blocks) {
     if (!b.text) continue;
     const last = out.at(-1);
-    const startNew = !last || (hasHeadings ? b.heading : last.text.length + b.text.length > SECTION_CHARS);
+    const startNew = !last || (hasHeadings ? b.heading : last.text.length + b.text.length > LESSON_CHARS);
     if (startNew) out.push({ label: b.text.split('\n')[0]?.slice(0, LABEL_CHARS) ?? '', text: b.text });
     else last.text += `\n\n${b.text}`;
   }

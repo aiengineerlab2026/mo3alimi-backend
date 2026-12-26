@@ -80,22 +80,22 @@ describe('image references', () => {
     expect(res.headers['content-security-policy']).toContain('sandbox');
     expect(res.rawPayload.equals(PNG)).toBe(true);
     expect((await app.inject({ url: `/api/v1/documents/${doc?.id}/units/1/image`, headers: await login(app, 'teacher2') })).statusCode).toBe(404);
-    expect((await app.inject({ url: `/api/v1/documents/${doc?.id}/units/1/image`, headers: await login(app, 'student1') })).statusCode).toBe(403);
+    expect((await app.inject({ url: `/api/v1/documents/${doc?.id}/units/1/image`, headers: await login(app, 'student1') })).statusCode).toBe(404); // not a member
     expect((await app.inject({ url: `/api/v1/documents/${doc?.id}/units/1/image` })).statusCode).toBe(401);
   });
 
-  it('stores "show during explanation" per section reference, off by default, kept on duplicate', async () => {
+  it('stores "show during explanation" per lesson reference, off by default, kept on duplicate', async () => {
     const { app, t, course, upload, docs } = await setup();
     await upload('diagram.png', PNG);
     const [doc] = await docs();
-    const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1 }] } })).json<{ id: string; references: unknown[] }>();
-    expect(section.references).toEqual([{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: false }]);
-    const put = await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/references`, headers: t, payload: { references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true }] } });
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1 }] } })).json<{ id: string; references: unknown[] }>();
+    expect(lesson.references).toEqual([{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: false }]);
+    const put = await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/references`, headers: t, payload: { references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true }] } });
     expect(put.json<{ references: unknown[] }>().references).toEqual([{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true }]);
-    const other = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1 }] } })).json<{ references: { showDuringExplanation: boolean }[] }>();
-    expect(other.references[0]?.showDuringExplanation).toBe(false); // per section, not per document
-    const copy = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/duplicate`, headers: t })).json<{ references: { showDuringExplanation: boolean }[] }>();
+    const other = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 9', references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1 }] } })).json<{ references: { showDuringExplanation: boolean }[] }>();
+    expect(other.references[0]?.showDuringExplanation).toBe(false); // per lesson, not per document
+    const copy = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/duplicate`, headers: t })).json<{ references: { showDuringExplanation: boolean }[] }>();
     expect(copy.references[0]?.showDuringExplanation).toBe(true);
-    expect((await app.inject({ method: 'PUT', url: `/api/v1/sections/${section.id}/references`, headers: t, payload: { references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: 'yes' }] } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/references`, headers: t, payload: { references: [{ documentId: doc?.id, fromUnit: 1, toUnit: 1, showDuringExplanation: 'yes' }] } })).statusCode).toBe(400);
   });
 });

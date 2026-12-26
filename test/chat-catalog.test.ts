@@ -25,12 +25,12 @@ async function chat(app: Awaited<ReturnType<typeof setup>>['app'], headers: Reco
 const prompt = (gemini: ReturnType<typeof fakeProvider>) => gemini.calls.at(-1) as LlmRequest;
 
 describe('teacher chat catalog', () => {
-  it('sends this teacher’s courses and sections to the model, not another teacher’s', async () => {
+  it('sends this teacher’s courses and lessons to the model, not another teacher’s', async () => {
     const { app, gemini, teacher, other } = await setup();
     const mine = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: teacher, payload: { title: 'Physics 10', language: 'en', description: 'Mechanics', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
     await app.inject({
       method: 'POST',
-      url: `/api/v1/courses/${mine.id}/sections`,
+      url: `/api/v1/courses/${mine.id}/lessons`,
       headers: teacher,
       payload: { title: 'Inertia', targetAudience: 'Grade 10 students', description: 'Teach inertia with examples.' },
     });

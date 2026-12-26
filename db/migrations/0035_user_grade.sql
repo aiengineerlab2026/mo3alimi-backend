@@ -1,0 +1,1 @@
+ALTER TABLE "app"."users" ADD COLUMN "grade" text DEFAULT '' NOT NULL;

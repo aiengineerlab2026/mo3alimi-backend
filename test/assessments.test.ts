@@ -7,7 +7,7 @@ import { createUser, db, fakeProvider, login, makeApp, resetDbBeforeEach } from 
 resetDbBeforeEach();
 
 const part = (type: string) => ({ type, title: type, content: 'Inertia keeps objects moving.', narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] });
-const SECTION_PLAN = { title: 'Inertia', summary: 's', objectives: ['o'], durationMinutes: 20, suggestedAssessments: ['Quiz on inertia'], parts: [part('introduction'), part('concept'), part('summary')] };
+const LESSON_PLAN = { title: 'Inertia', summary: 's', objectives: ['o'], durationMinutes: 20, suggestedAssessments: ['Quiz on inertia'], parts: [part('introduction'), part('concept'), part('summary')] };
 const ASSESSMENT_PLAN = {
   title: 'Inertia quiz',
   questions: [
@@ -17,7 +17,7 @@ const ASSESSMENT_PLAN = {
 };
 
 async function setup() {
-  let reply = JSON.stringify(SECTION_PLAN);
+  let reply = JSON.stringify(LESSON_PLAN);
   const provider = fakeProvider('gemini-flash', { reply: () => reply });
   const queue = inlineJobs();
   const app = await makeApp({}, [provider, fakeProvider('gpt-sol', { ready: false })], queue);
@@ -27,49 +27,49 @@ async function setup() {
   await createUser('student', 'student1');
   const t = await login(app, 'teacher1');
   const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Physics', language: 'en', audience: { targetAudience: 'Grade 10 students' } } })).json<{ id: string }>();
-  const section = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', description: 'Teach inertia with examples.' } })).json<{ id: string }>();
-  await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/generate`, headers: t });
+  const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 9', description: 'Teach inertia with examples.' } })).json<{ id: string }>();
+  await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
   await queue.idle();
-  await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/draft/accept`, headers: t });
-  return { app, provider, queue, t, course, section, setReply: (r: string) => (reply = r) };
+  await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/accept`, headers: t });
+  return { app, provider, queue, t, course, lesson, setReply: (r: string) => (reply = r) };
 }
 
 type A = { id: string; status: string; source: string; questionCount: number; title: string; lastError: string | null };
 
 describe('assessments', () => {
-  it('generating a section never creates assessments by itself', async () => {
-    const { app, t, section } = await setup();
+  it('generating a lesson never creates assessments by itself', async () => {
+    const { app, t, lesson } = await setup();
     expect(await db.select().from(assessments)).toHaveLength(0);
-    expect((await app.inject({ url: `/api/v1/sections/${section.id}/assessments`, headers: t })).json<{ items: A[] }>().items).toEqual([]);
+    expect((await app.inject({ url: `/api/v1/lessons/${lesson.id}/assessments`, headers: t })).json<{ items: A[] }>().items).toEqual([]);
   });
 
-  it('creates an AI assessment only after the draft is saved when the teacher ticked it at section creation', async () => {
+  it('creates an AI assessment only after the draft is saved when the teacher ticked it at lesson creation', async () => {
     const { app, queue, t, course, setReply } = await setup();
-    const sec = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/sections`, headers: t, payload: { targetAudience: 'Grade 9', description: 'Teach inertia with examples.', autoAssessment: true } })).json<{ id: string; autoAssessment: boolean }>();
+    const sec = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 9', description: 'Teach inertia with examples.', autoAssessment: true } })).json<{ id: string; autoAssessment: boolean }>();
     expect(sec.autoAssessment).toBe(true);
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${sec.id}/generate`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${sec.id}/generate`, headers: t });
     await queue.idle();
     expect(await db.select().from(assessments)).toHaveLength(0); // nothing while the draft is under review
 
     setReply(JSON.stringify(ASSESSMENT_PLAN));
-    const saved = (await app.inject({ method: 'POST', url: `/api/v1/sections/${sec.id}/draft/accept`, headers: t })).json<{ section: { autoAssessment: boolean } }>();
-    expect(saved.section.autoAssessment).toBe(false);
+    const saved = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${sec.id}/draft/accept`, headers: t })).json<{ lesson: { autoAssessment: boolean } }>();
+    expect(saved.lesson.autoAssessment).toBe(false);
     await queue.idle();
-    const items = (await app.inject({ url: `/api/v1/sections/${sec.id}/assessments`, headers: t })).json<{ items: A[] }>().items;
+    const items = (await app.inject({ url: `/api/v1/lessons/${sec.id}/assessments`, headers: t })).json<{ items: A[] }>().items;
     expect(items).toEqual([expect.objectContaining({ source: 'ai', status: 'draft', questionCount: 2 })]);
 
     // Regenerating and saving again does not create a second one.
-    setReply(JSON.stringify(SECTION_PLAN));
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${sec.id}/generate`, headers: t });
+    setReply(JSON.stringify(LESSON_PLAN));
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${sec.id}/generate`, headers: t });
     await queue.idle();
-    await app.inject({ method: 'POST', url: `/api/v1/sections/${sec.id}/draft/accept`, headers: t });
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${sec.id}/draft/accept`, headers: t });
     await queue.idle();
     expect(await db.select().from(assessments)).toHaveLength(1);
   });
 
   it('enforces teacher-only access and ownership (404 for other teachers)', async () => {
-    const { app, t, section } = await setup();
-    const a = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/assessments`, headers: t, payload: { title: 'Mine' } })).json<A>();
+    const { app, t, lesson } = await setup();
+    const a = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/assessments`, headers: t, payload: { title: 'Mine' } })).json<A>();
     const t2 = await login(app, 'teacher2');
     const s = await login(app, 'student1');
     expect((await app.inject({ url: `/api/v1/assessments/${a.id}` })).statusCode).toBe(401);
@@ -79,8 +79,8 @@ describe('assessments', () => {
       { method: 'PATCH' as const, url: `/api/v1/assessments/${a.id}`, payload: { title: 'x y' } },
       { method: 'DELETE' as const, url: `/api/v1/assessments/${a.id}` },
       { method: 'POST' as const, url: `/api/v1/assessments/${a.id}/questions`, payload: { type: 'essay' } },
-      { method: 'POST' as const, url: `/api/v1/sections/${section.id}/assessments`, payload: { title: 'Steal' } },
-      { method: 'POST' as const, url: `/api/v1/sections/${section.id}/assessments/generate`, payload: {} },
+      { method: 'POST' as const, url: `/api/v1/lessons/${lesson.id}/assessments`, payload: { title: 'Steal' } },
+      { method: 'POST' as const, url: `/api/v1/lessons/${lesson.id}/assessments/generate`, payload: {} },
     ]) {
       const res = await app.inject({ ...req, headers: t2 });
       expect(res.statusCode, req.url).toBe(404);
@@ -89,8 +89,8 @@ describe('assessments', () => {
   });
 
   it('manual: create, add and edit questions, and publish only when complete', async () => {
-    const { app, t, section } = await setup();
-    const a = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/assessments`, headers: t, payload: { title: 'Unit check' } })).json<A>();
+    const { app, t, lesson } = await setup();
+    const a = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/assessments`, headers: t, payload: { title: 'Unit check' } })).json<A>();
     expect(a).toMatchObject({ source: 'manual', status: 'draft' });
     const q = (await app.inject({ method: 'POST', url: `/api/v1/assessments/${a.id}/questions`, headers: t, payload: { type: 'multiple_choice', prompt: 'Pick one' } })).json<{ id: string; options: { id: string }[] }>();
     expect(q.options).toHaveLength(2);
@@ -103,10 +103,10 @@ describe('assessments', () => {
     expect((await app.inject({ url: `/api/v1/assessments/${a.id}`, headers: t })).json<{ assessment: A }>().assessment.status).toBe('draft');
   });
 
-  it('AI: only on request, grounded in the section, with the teacher request delimited', async () => {
-    const { app, provider, queue, t, section, setReply } = await setup();
+  it('AI: only on request, grounded in the lesson, with the teacher request delimited', async () => {
+    const { app, provider, queue, t, lesson, setReply } = await setup();
     setReply(JSON.stringify(ASSESSMENT_PLAN));
-    const res = await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/assessments/generate`, headers: t, payload: { instructions: 'Focus on everyday examples', questionCount: 2, types: ['multiple_choice', 'essay'] } });
+    const res = await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/assessments/generate`, headers: t, payload: { instructions: 'Focus on everyday examples', questionCount: 2, types: ['multiple_choice', 'essay'] } });
     expect(res.statusCode).toBe(202);
     expect(res.json<A>()).toMatchObject({ status: 'generating', source: 'ai' });
     await queue.idle();
@@ -120,14 +120,14 @@ describe('assessments', () => {
   });
 
   it('AI: drops question types that were not requested and fails safely on invalid output', async () => {
-    const { app, queue, t, section, setReply } = await setup();
+    const { app, queue, t, lesson, setReply } = await setup();
     setReply(JSON.stringify(ASSESSMENT_PLAN));
-    const only = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/assessments/generate`, headers: t, payload: { questionCount: 5, types: ['multiple_choice'] } })).json<A>();
+    const only = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/assessments/generate`, headers: t, payload: { questionCount: 5, types: ['multiple_choice'] } })).json<A>();
     await queue.idle();
     expect((await app.inject({ url: `/api/v1/assessments/${only.id}`, headers: t })).json<{ assessment: A }>().assessment.questionCount).toBe(1);
 
     setReply(JSON.stringify({ title: 'x', questions: [{ type: 'multiple_choice', prompt: 'No key', options: [{ id: 'a', text: 'A' }], correctOptionId: 'z', expectedAnswer: null, rubric: null, points: 1 }] }));
-    const bad = (await app.inject({ method: 'POST', url: `/api/v1/sections/${section.id}/assessments/generate`, headers: t, payload: {} })).json<A>();
+    const bad = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/assessments/generate`, headers: t, payload: {} })).json<A>();
     await queue.idle();
     expect((await app.inject({ url: `/api/v1/assessments/${bad.id}`, headers: t })).json<{ assessment: A }>().assessment).toMatchObject({ status: 'failed', lastError: 'AI_INVALID_OUTPUT', questionCount: 0 });
   });

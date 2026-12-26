@@ -1,7 +1,8 @@
+import { canManage, canTeach } from './course-access.js';
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, ne, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, ne, notInArray, or } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { courseSections, courses, partVideos } from '../../db/schema.js';
+import { courseMembers, courseLessons, courses, partVideos } from '../../db/schema.js';
 import { AppError } from '../../shared/http/errors.js';
 import { CHUNK_BYTES, type ObjectStore } from '../../shared/storage.js';
 
@@ -40,15 +41,28 @@ export const videoView = (v: Video) => ({
  * Kept apart from reference documents (RAG) and student answer attachments. Owner-scoped (404 otherwise).
  */
 export function createVideosService(db: Db, store: ObjectStore, maxBytes: number) {
-  async function ownSection(owner: Owner, sectionId: string) {
+  async function ownLesson(owner: Owner, lessonId: string) {
     const [row] = await db
-      .select({ section: courseSections })
-      .from(courseSections)
-      .innerJoin(courses, eq(courses.id, courseSections.courseId))
-      .where(and(eq(courseSections.id, sectionId), eq(courses.ownerId, owner.id)))
+      .select({ lesson: courseLessons })
+      .from(courseLessons)
+      .innerJoin(courses, eq(courses.id, courseLessons.courseId))
+      .where(and(eq(courseLessons.id, lessonId), canManage(owner.id)))
       .limit(1);
     if (!row) throw notFound();
-    return row.section;
+    return row.lesson;
+  }
+
+  /** A ready video for playback: the course owner or a member; else 404. */
+  async function playableVideo(user: Owner, videoId: string) {
+    const [row] = await db
+      .select({ video: partVideos })
+      .from(partVideos)
+      .innerJoin(courses, eq(courses.id, partVideos.courseId))
+      .leftJoin(courseMembers, and(eq(courseMembers.courseId, courses.id), eq(courseMembers.userId, user.id)))
+      .where(and(eq(partVideos.id, videoId), or(canTeach(user.id), isNotNull(courseMembers.userId))))
+      .limit(1);
+    if (!row) throw notFound();
+    return row.video;
   }
 
   async function ownVideo(owner: Owner, videoId: string) {
@@ -56,17 +70,17 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
       .select({ video: partVideos })
       .from(partVideos)
       .innerJoin(courses, eq(courses.id, partVideos.courseId))
-      .where(and(eq(partVideos.id, videoId), eq(courses.ownerId, owner.id)))
+      .where(and(eq(partVideos.id, videoId), canManage(owner.id)))
       .limit(1);
     if (!row) throw notFound();
     return row.video;
   }
 
-  const ready = (sectionId: string, partKey: string) =>
+  const ready = (lessonId: string, partKey: string) =>
     db
       .select()
       .from(partVideos)
-      .where(and(eq(partVideos.sectionId, sectionId), eq(partVideos.partKey, partKey), eq(partVideos.status, 'ready')))
+      .where(and(eq(partVideos.lessonId, lessonId), eq(partVideos.partKey, partKey), eq(partVideos.status, 'ready')))
       .orderBy(desc(partVideos.createdAt))
       .limit(1)
       .then((r) => r[0]);
@@ -81,30 +95,30 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
   return {
     storageStatus: () => store.status,
 
-    /** The section's videos (ready ones, plus uploads in progress so they can be resumed). */
-    async list(owner: Owner, sectionId: string) {
-      const section = await ownSection(owner, sectionId);
-      const rows = await db.select().from(partVideos).where(eq(partVideos.sectionId, section.id)).orderBy(desc(partVideos.createdAt));
+    /** The lesson's videos (ready ones, plus uploads in progress so they can be resumed). */
+    async list(owner: Owner, lessonId: string) {
+      const lesson = await ownLesson(owner, lessonId);
+      const rows = await db.select().from(partVideos).where(eq(partVideos.lessonId, lesson.id)).orderBy(desc(partVideos.createdAt));
       return rows.map(videoView);
     },
 
-    /** For lessons: the ready video of each part key. Callers have already authorized the section. */
-    async forSection(sectionId: string) {
-      const rows = await db.select().from(partVideos).where(and(eq(partVideos.sectionId, sectionId), eq(partVideos.status, 'ready'))).orderBy(desc(partVideos.createdAt));
+    /** For lessons: the ready video of each part key. Callers have already authorized the lesson. */
+    async forLesson(lessonId: string) {
+      const rows = await db.select().from(partVideos).where(and(eq(partVideos.lessonId, lessonId), eq(partVideos.status, 'ready'))).orderBy(desc(partVideos.createdAt));
       const byKey = new Map<string, Video>();
       for (const r of rows) if (!byKey.has(r.partKey)) byKey.set(r.partKey, r);
       return byKey;
     },
 
-    /** Starts an upload for a part (`keys` = the section's current part keys, from saved parts and the draft). */
-    async begin(owner: Owner, sectionId: string, keys: ReadonlySet<string>, input: { partKey: string; fileName: string; sizeBytes: number; required?: boolean }) {
-      const section = await ownSection(owner, sectionId);
+    /** Starts an upload for a part (`keys` = the lesson's current part keys, from saved parts and the draft). */
+    async begin(owner: Owner, lessonId: string, keys: ReadonlySet<string>, input: { partKey: string; fileName: string; sizeBytes: number; required?: boolean }) {
+      const lesson = await ownLesson(owner, lessonId);
       if (!keys.has(input.partKey)) throw notFound();
       if (store.status !== 'ready') throw new AppError(503, 'STORAGE_NOT_CONFIGURED', 'Video storage is not configured on the server');
       if (input.sizeBytes > maxBytes) throw new AppError(413, 'VIDEO_TOO_LARGE', `Videos can be at most ${Math.round(maxBytes / 1024 / 1024)} MB`);
       const id = randomUUID();
-      const storageKey = `${section.courseId}/${id}`;
-      const current = await ready(section.id, input.partKey);
+      const storageKey = `${lesson.courseId}/${id}`;
+      const current = await ready(lesson.id, input.partKey);
       const handle = await store.begin(storageKey, input.sizeBytes, 'application/octet-stream').catch(() => {
         throw new AppError(502, 'STORAGE_ERROR', 'The video could not be stored. Try again.');
       });
@@ -112,8 +126,8 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
         .insert(partVideos)
         .values({
           id,
-          courseId: section.courseId,
-          sectionId: section.id,
+          courseId: lesson.courseId,
+          lessonId: lesson.id,
           partKey: input.partKey,
           storageKey,
           uploadHandle: handle,
@@ -167,7 +181,7 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
         const older = await db
           .select()
           .from(partVideos)
-          .where(and(eq(partVideos.sectionId, v.sectionId), eq(partVideos.partKey, v.partKey), ne(partVideos.id, v.id)));
+          .where(and(eq(partVideos.lessonId, v.lessonId), eq(partVideos.partKey, v.partKey), ne(partVideos.id, v.id)));
         await drop(older);
       }
       return videoView(next);
@@ -198,7 +212,7 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
 
     /** Authorized range read for <video> (seeking). */
     async stream(owner: Owner, videoId: string, range: { start: number; end?: number } | undefined) {
-      const v = await ownVideo(owner, videoId);
+      const v = await playableVideo(owner, videoId);
       if (v.status !== 'ready') throw notFound();
       if (range && range.start >= v.sizeBytes) throw new AppError(416, 'RANGE_NOT_SATISFIABLE', 'Requested range is outside the video');
       const out = await store.read(v.storageKey, range && { start: range.start, end: Math.min(range.end ?? v.sizeBytes - 1, v.sizeBytes - 1) }).catch(() => {
@@ -208,26 +222,26 @@ export function createVideosService(db: Db, store: ObjectStore, maxBytes: number
     },
 
     async captions(owner: Owner, videoId: string) {
-      const v = await ownVideo(owner, videoId);
+      const v = await playableVideo(owner, videoId);
       if (!v.captionsVtt) throw notFound();
       return v.captionsVtt;
     },
 
     /** After parts are replaced or deleted: videos whose part no longer exists go too (with their files). */
-    async removeOrphans(sectionId: string, keepKeys: readonly string[]) {
+    async removeOrphans(lessonId: string, keepKeys: readonly string[]) {
       const rows = await db
         .select()
         .from(partVideos)
-        .where(and(eq(partVideos.sectionId, sectionId), keepKeys.length ? notInArray(partVideos.partKey, [...keepKeys]) : undefined));
+        .where(and(eq(partVideos.lessonId, lessonId), keepKeys.length ? notInArray(partVideos.partKey, [...keepKeys]) : undefined));
       await drop(rows);
     },
 
-    /** Before a section or course is deleted (rows cascade; this removes the stored files). */
-    async removeFiles(where: { sectionId?: string; courseId?: string }) {
+    /** Before a lesson or course is deleted (rows cascade; this removes the stored files). */
+    async removeFiles(where: { lessonId?: string; courseId?: string }) {
       const rows = await db
         .select()
         .from(partVideos)
-        .where(where.sectionId ? eq(partVideos.sectionId, where.sectionId) : eq(partVideos.courseId, where.courseId ?? ''));
+        .where(where.lessonId ? eq(partVideos.lessonId, where.lessonId) : eq(partVideos.courseId, where.courseId ?? ''));
       await Promise.all(rows.map((r) => store.remove(r.storageKey).catch(() => {})));
     },
   };

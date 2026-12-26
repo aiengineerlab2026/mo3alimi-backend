@@ -7,8 +7,9 @@ import { createDb } from '../src/db/client.js';
 import { users } from '../src/db/schema.js';
 import { EMBEDDING_DIMS } from '../src/db/schema.js';
 import { VoiceRejectedError, type Embedder, type LlmEvent, type LlmProvider, type ImageGen, type LlmRequest, type ModelKey, type SpeechSynth } from '../src/modules/ai/llm.js';
-import { SECTION_REVIEW_SYSTEM_PROMPT, SECTION_STORYLINE_SYSTEM_PROMPT } from '../src/modules/courses/section-generation-prompts.js';
+import { LESSON_REVIEW_SYSTEM_PROMPT, LESSON_STORYLINE_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
+import { memoryBlobs, type BlobStore } from '../src/shared/r2.js';
 import { hashPassword } from '../src/modules/auth/password.js';
 import { TEST_DATABASE_URL } from './global-setup.js';
 
@@ -18,7 +19,7 @@ afterAll(() => pool.end());
 /** Each test starts from empty tables. */
 export function resetDbBeforeEach() {
   beforeEach(async () => {
-    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota, app.courses, app.course_sections, app.teaching_parts, app.jobs, app.course_documents, app.document_chunks, app.section_references, app.assessments, app.assessment_questions, app.prompt_hides, app.learning_sessions, app.learning_messages cascade`);
+    await db.execute(sql`truncate app.users, app.sessions, app.password_resets, app.audit_logs, app.llm_settings, app.ai_usage, app.conversations, app.messages, app.guest_quota, app.courses, app.course_lessons, app.teaching_parts, app.jobs, app.course_documents, app.document_chunks, app.lesson_references, app.assessments, app.assessment_questions, app.prompt_hides, app.learning_sessions, app.learning_messages cascade`);
   });
 }
 
@@ -29,7 +30,7 @@ export const STORYLINE = JSON.stringify({ scenario: 'A bus stops suddenly', beat
 
 /**
  * Fake LLM provider: deterministic, offline. Records requests for assertions.
- * Section generation also runs a storyline and a review step: unless a test sets `storyline` / `review`, they
+ * Lesson generation also runs a storyline and a review step: unless a test sets `storyline` / `review`, they
  * get a valid storyline and an "ok" review and are recorded in `pipelineCalls`, so `calls` keeps the main requests.
  */
 export function fakeProvider(
@@ -49,10 +50,10 @@ export function fakeProvider(
     verify: async () => {},
     async *stream(req): AsyncIterable<LlmEvent> {
       let text: string;
-      if (req.system === SECTION_STORYLINE_SYSTEM_PROMPT) {
+      if (req.system === LESSON_STORYLINE_SYSTEM_PROMPT) {
         pipelineCalls.push(req);
         text = opts.storyline ?? STORYLINE;
-      } else if (req.system === SECTION_REVIEW_SYSTEM_PROMPT) {
+      } else if (req.system === LESSON_REVIEW_SYSTEM_PROMPT) {
         pipelineCalls.push(req);
         text = opts.review ?? '{"ok":true,"issues":[]}';
       } else {
@@ -147,14 +148,14 @@ export function fakeImage(opts: { ready?: boolean } = {}) {
   return image;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage()): Promise<App> {
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage(), blobs: BlobStore = memoryBlobs()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image, blobs });
   await app.ready();
   return app;
 }
 
-export async function createUser(role: 'admin' | 'teacher' | 'student', username: string, extra: Partial<typeof users.$inferInsert> = {}) {
+export async function createUser(role: 'admin' | 'teacher' | 'student' | 'organization', username: string, extra: Partial<typeof users.$inferInsert> = {}) {
   const password = 'correct-horse-battery';
   await db.insert(users).values({ username, email: `${username}@example.test`, displayName: username, role, passwordHash: await hashPassword(password), ...extra });
   return { username, password };
