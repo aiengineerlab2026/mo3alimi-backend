@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { courseMembers, llmSettings, users } from '../src/db/schema.js';
+import { courseMembers, courseStaff, llmSettings, users } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
@@ -45,6 +45,29 @@ async function setup() {
 type Learner = { status: string; currentIndex: number; score: number | null; firstScore: number | null; current: { position: number; type: string; tries: number; hint: string | null } | null; answered: { position: number; score: number; feedback: string; correctOptionId: string | null; skipped: boolean; firstCorrect: boolean; attempts: number }[] };
 
 describe('exercises', () => {
+  it('shows progress to whoever teaches the course, read-only; others get 404', async () => {
+    const { app, queue, h, ids, courseId, create } = await setup();
+    const exId = (await create({ studentIds: [ids.s1] })).json<{ id: string }>().id;
+    await queue.idle();
+    // teacher2 is assigned to teach teacher1's course; teacher3 has nothing to do with it.
+    await db.insert(courseStaff).values({ courseId, userId: ids.t2, role: 'teacher' });
+    await createUser('teacher', 'teacher3');
+    const t3 = await login(app, 'teacher3');
+
+    const list = (await app.inject({ url: '/api/v1/exercises', headers: h.t2 })).json<{ items: { id: string; mine: boolean; ownerName: string | null }[] }>();
+    expect(list.items).toMatchObject([{ id: exId, mine: false }]);
+    expect(list.items[0]?.ownerName).toBeTruthy();
+    expect((await app.inject({ url: '/api/v1/exercises', headers: h.t1 })).json<{ items: { mine: boolean; ownerName: string | null }[] }>().items).toMatchObject([{ mine: true, ownerName: null }]);
+    expect((await app.inject({ url: `/api/v1/exercises/${exId}`, headers: h.t2 })).json<{ mine: boolean }>().mine).toBe(false);
+
+    // Viewing is not editing.
+    expect((await app.inject({ method: 'POST', url: `/api/v1/exercises/${exId}/assign`, headers: h.t2 })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/exercises/${exId}`, headers: h.t2 })).statusCode).toBe(404);
+
+    expect((await app.inject({ url: `/api/v1/exercises/${exId}`, headers: t3 })).statusCode).toBe(404);
+    expect((await app.inject({ url: '/api/v1/exercises', headers: t3 })).json<{ items: unknown[] }>().items).toEqual([]);
+  });
+
   it('drafts with AI, revises, assigns and notifies only the chosen learners', async () => {
     const { app, queue, prompts, h, ids, create } = await setup();
     expect((await create({ studentIds: [ids.s1, ids.s3] })).json<{ error: { code: string } }>().error.code).toBe('NOT_MEMBERS');
@@ -79,8 +102,8 @@ describe('exercises', () => {
     expect((await app.inject({ method: 'POST', url: '/api/v1/me/notifications/read', headers: h.s1, payload: {} })).statusCode).toBe(204);
     expect((await app.inject({ url: '/api/v1/me/notifications', headers: h.s1 })).json<{ unread: number }>().unread).toBe(0);
 
-    const list = (await app.inject({ url: '/api/v1/exercises', headers: h.t1 })).json<{ items: { learners: number; started: number; people: { displayName: string }[] }[] }>();
-    expect(list.items[0]).toMatchObject({ learners: 1, started: 0, people: [{ displayName: 'Lina Haddad' }] });
+    const list = (await app.inject({ url: '/api/v1/exercises', headers: h.t1 })).json<{ items: { learners: number; started: number; questions: number; answered: number; people: { displayName: string }[] }[] }>();
+    expect(list.items[0]).toMatchObject({ learners: 1, started: 0, questions: 3, answered: 0, people: [{ displayName: 'Lina Haddad' }] });
     expect((await app.inject({ url: '/api/v1/exercises', headers: h.t2 })).json<{ items: unknown[] }>().items).toHaveLength(0);
   });
 
@@ -109,6 +132,8 @@ describe('exercises', () => {
     expect((await app.inject({ method: 'POST', url: `${url}/answers`, headers: h.s1, payload: { position: 0, answer: 'z' } })).statusCode).toBe(400);
     const a1 = await app.inject({ method: 'POST', url: `${url}/answers`, headers: h.s1, payload: { position: 0, answer: 'a' } });
     expect(a1.json<Learner>().answered[0]).toMatchObject({ score: 1, correctOptionId: 'a' });
+    // The teacher's list counts questions reached, not only finished learners.
+    expect((await app.inject({ url: '/api/v1/exercises', headers: h.t1 })).json<{ items: { answered: number; questions: number }[] }>().items[0]).toMatchObject({ answered: 1, questions: 3 });
     expect(a1.body).not.toContain('SECRET-KEY');
     expect(a1.body).not.toContain('SECRET-RUBRIC');
     // A repeated or stale request changes nothing.

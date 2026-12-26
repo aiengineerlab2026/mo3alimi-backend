@@ -1,5 +1,5 @@
 import { canTeach } from '../courses/course-access.js';
-import { and, asc, desc, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../../db/client.js';
 import { courseLessons, courseMembers, courses, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, jobs, learningResults, learningSessions, lessonEvaluations, teachingParts, users } from '../../db/schema.js';
@@ -166,6 +166,17 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
     return e;
   }
 
+  /**
+   * Read access to an exercise's progress: its owner, plus whoever teaches its course (the owning organization and
+   * the teachers it assigned). Editing, assigning and deleting stay with the owner (`ownExercise`).
+   */
+  const canSee = (userId: string) => or(eq(exercises.ownerId, userId), canTeach(userId));
+  async function seeExercise(user: Owner, id: string) {
+    const [row] = await db.select({ e: exercises }).from(exercises).innerJoin(courses, eq(courses.id, exercises.courseId)).where(and(eq(exercises.id, id), canSee(user.id))).limit(1);
+    if (!row) throw notFound();
+    return row.e;
+  }
+
   /** Of `ids`, those who joined the course. */
   async function membersOf(courseId: string, ids: string[]) {
     if (!ids.length) return [];
@@ -192,7 +203,8 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
 
   /** The teacher's view: questions with keys, every learner's progress and answers, and for improvement before/after. */
   async function teacherView(owner: Owner, id: string) {
-    const e = await ownExercise(owner, id);
+    const e = await seeExercise(owner, id);
+    const [author] = e.ownerId === owner.id ? [] : await db.select({ displayName: users.displayName }).from(users).where(eq(users.id, e.ownerId)).limit(1);
     const [c] = await db.select({ title: courses.title, language: courses.language }).from(courses).where(eq(courses.id, e.courseId)).limit(1);
     const [lesson] = e.lessonId ? await db.select({ title: courseLessons.title }).from(courseLessons).where(eq(courseLessons.id, e.lessonId)).limit(1) : [];
     const qs = await questionsOf(e.id);
@@ -223,6 +235,8 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
       focus: e.focus,
       status: e.status as 'generating' | 'draft' | 'assigned' | 'failed',
       lastError: e.lastError,
+      mine: e.ownerId === owner.id,
+      ownerName: author?.displayName ?? null,
       recipients: people,
       questions: qs.map((q) => ({ position: q.position, type: q.type as QType, prompt: q.prompt, options: q.options, correctOptionId: q.correctOptionId, pairs: q.pairs, expectedAnswer: q.expectedAnswer, rubric: q.rubric, hint: q.hint, objective: q.objective })),
       objectives,
@@ -561,10 +575,11 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
 
     async list(owner: Owner) {
       const rows = await db
-        .select({ e: exercises, courseTitle: courses.title })
+        .select({ e: exercises, courseTitle: courses.title, ownerName: users.displayName })
         .from(exercises)
         .innerJoin(courses, eq(courses.id, exercises.courseId))
-        .where(eq(exercises.ownerId, owner.id))
+        .innerJoin(users, eq(users.id, exercises.ownerId))
+        .where(canSee(owner.id))
         .orderBy(desc(exercises.createdAt))
         .limit(100);
       const stats = rows.length
@@ -575,19 +590,30 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
               started: sql<number>`(count(*) filter (where ${exerciseAssignments.status} <> 'assigned'))::int`,
               completed: sql<number>`(count(*) filter (where ${exerciseAssignments.status} = 'completed'))::int`,
               avgScore: sql<number | null>`avg(${exerciseAssignments.score})::float`,
+              // Questions reached by learners still working (finished ones count in full below).
+              reached: sql<number>`(coalesce(sum(${exerciseAssignments.currentIndex}) filter (where ${exerciseAssignments.status} <> 'completed'), 0))::int`,
             })
             .from(exerciseAssignments)
             .where(inArray(exerciseAssignments.exerciseId, rows.map((r) => r.e.id)))
             .groupBy(exerciseAssignments.exerciseId)
         : [];
+      const counts = rows.length
+        ? await db
+            .select({ exerciseId: exerciseQuestions.exerciseId, n: sql<number>`count(*)::int` })
+            .from(exerciseQuestions)
+            .where(inArray(exerciseQuestions.exerciseId, rows.map((r) => r.e.id)))
+            .groupBy(exerciseQuestions.exerciseId)
+        : [];
       // Who each exercise is for (first 5): the owner picked these learners, and the exercise page already names them.
       const ids = [...new Set(rows.flatMap((r) => r.e.recipients.slice(0, 5)))];
       const names = new Map((ids.length ? await db.select({ id: users.id, displayName: users.displayName }).from(users).where(inArray(users.id, ids)) : []).map((u) => [u.id, u.displayName]));
       return {
-        items: rows.map(({ e, courseTitle }) => {
+        items: rows.map(({ e, courseTitle, ownerName }) => {
           const s = stats.find((x) => x.exerciseId === e.id);
+          const questions = counts.find((x) => x.exerciseId === e.id)?.n ?? 0;
+          const answered = s ? Math.min(s.reached + s.completed * questions, s.total * questions) : 0;
           const people = e.recipients.slice(0, 5).flatMap((id) => (names.has(id) ? [{ id, displayName: names.get(id) ?? '' }] : []));
-          return { id: e.id, title: e.title, courseTitle, kind: e.kind as 'practice' | 'improvement', status: e.status as 'generating' | 'draft' | 'assigned' | 'failed', learners: s?.total ?? e.recipients.length, people, started: s?.started ?? 0, completed: s?.completed ?? 0, avgScore: s?.avgScore ?? null, createdAt: e.createdAt };
+          return { id: e.id, title: e.title, courseTitle, kind: e.kind as 'practice' | 'improvement', status: e.status as 'generating' | 'draft' | 'assigned' | 'failed', learners: s?.total ?? e.recipients.length, people, mine: e.ownerId === owner.id, ownerName: e.ownerId === owner.id ? null : ownerName, started: s?.started ?? 0, completed: s?.completed ?? 0, questions, answered, avgScore: s?.avgScore ?? null, createdAt: e.createdAt };
         }),
       };
     },

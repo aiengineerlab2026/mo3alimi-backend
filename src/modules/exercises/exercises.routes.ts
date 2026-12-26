@@ -27,6 +27,8 @@ const teacherView = z.object({
   focus: z.string(),
   status,
   lastError: z.string().nullable(),
+  mine: z.boolean(),
+  ownerName: z.string().nullable(),
   recipients: z.array(z.object({ id: z.uuid(), displayName: z.string() })),
   questions: z.array(
     z.object({
@@ -104,7 +106,7 @@ export const exercisesRoutes: FastifyPluginAsyncZod<{ exercises: ExercisesServic
       config: teacher,
       schema: {
         tags,
-        response: { 200: z.object({ items: z.array(z.object({ id: z.uuid(), title: z.string(), courseTitle: z.string(), kind, status, learners: z.number().int(), people: z.array(z.object({ id: z.uuid(), displayName: z.string() })).max(5), started: z.number().int(), completed: z.number().int(), avgScore: z.number().nullable(), createdAt: z.date() })) }) },
+        response: { 200: z.object({ items: z.array(z.object({ id: z.uuid(), title: z.string(), courseTitle: z.string(), kind, status, learners: z.number().int(), people: z.array(z.object({ id: z.uuid(), displayName: z.string() })).max(5), mine: z.boolean(), ownerName: z.string().nullable(), started: z.number().int(), completed: z.number().int(), questions: z.number().int(), answered: z.number().int(), avgScore: z.number().nullable(), createdAt: z.date() })) }) },
       },
     },
     (req) => exercises.list(requireUser(req)),
