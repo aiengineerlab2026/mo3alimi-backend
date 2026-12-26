@@ -32,7 +32,9 @@ const LEARNER_NOTE =
   ' When the learner asks about their progress, add after your answer one block per course concerned, exactly in this form, with the exact course title from <platform>; the numbers are the whole-course progress from <platform> (the app checks and corrects them): ```progress\n{"course": "Course title", "percent": 40, "done": 7, "total": 18}\n``` The app draws each block as a chart beside your answer, so do not repeat those numbers as a table.';
 
 const NAMING_NOTE =
-  ' When you mention a lesson or a part, always give its number and its name together, like: lesson 1 "Addition", part 3 "What is Addition?".';
+  ' When you mention a lesson or a part, always give its number and its name together, like: lesson 1 "Addition", part 3 "What is Addition?".' +
+  // Records outside the caller's scope are never in these messages, so this also hides whether they exist.
+  ' When asked about a specific record (a student, course, teacher, organization, class, lesson, part, exercise or test) that is not in the <platform>, <students> or <catalog> data, reply only with "<record type> not found", e.g. "Student not found" or "Course not found" (in Arabic: "الطالب غير موجود", "الدورة غير موجودة"). Do not guess, suggest similar names or explain why.';
 
 const SYSTEM: Record<AuthUser['role'], string> = {
   teacher:

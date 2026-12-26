@@ -77,6 +77,7 @@ describe('student assistant context', () => {
 
     expect(req.system).toContain('never solve or give answers for an exercise or test that is not finished');
     expect(req.system).toContain('give its number and its name together');
+    expect(req.system).toContain('reply only with "<record type> not found", e.g. "Student not found"');
     expect(blob).toContain('- Cedar Academy (organization)');
     expect(blob).toContain('class "Grade 7 B"; courses: "Algebra"');
     expect(blob).toContain('class "Science club" (invitation pending');
