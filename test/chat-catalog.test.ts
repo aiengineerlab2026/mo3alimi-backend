@@ -60,3 +60,21 @@ describe('teacher chat catalog', () => {
     await app.close();
   });
 });
+
+describe('chat history', () => {
+  it('lists message counts and lets only the owner rename a chat', async () => {
+    const { app, teacher, other } = await setup();
+    const { id } = await chat(app, teacher, 'Hello');
+    const list = (await app.inject({ url: '/api/v1/conversations', headers: teacher })).json<{ items: { id: string; messageCount: number }[] }>();
+    expect(list.items.find((c) => c.id === id)?.messageCount).toBe(2);
+
+    const theirs = await app.inject({ method: 'PATCH', url: `/api/v1/conversations/${id}`, headers: other, payload: { title: 'Stolen' } });
+    expect(theirs.statusCode).toBe(404);
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/conversations/${id}`, headers: teacher, payload: { title: '  ' } })).statusCode).toBe(400);
+
+    const renamed = await app.inject({ method: 'PATCH', url: `/api/v1/conversations/${id}`, headers: teacher, payload: { title: '  My chat ' } });
+    expect(renamed.statusCode).toBe(200);
+    expect(renamed.json<{ title: string }>().title).toBe('My chat');
+    expect((await app.inject({ url: '/api/v1/conversations', headers: other })).json<{ items: unknown[] }>().items).toEqual([]);
+  });
+});

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { Db } from '../../db/client.js';
@@ -15,6 +15,7 @@ import { progressFixer, type ProgressFact } from './progress-blocks.js';
 
 const anyRole = { access: { roles: ['admin', 'teacher', 'student', 'organization'] as const } };
 const conversationView = z.object({ id: z.uuid(), kind: z.string(), title: z.string(), updatedAt: z.date() });
+const conversationListItem = conversationView.extend({ messageCount: z.number().int() });
 const suggestion = z.object({ kind: z.literal('improvement'), studentId: z.uuid(), studentName: z.string(), lessonId: z.uuid(), lessonTitle: z.string(), courseTitle: z.string(), rating: z.enum(['good', 'fair']), again: z.boolean() });
 type Suggestion = z.output<typeof suggestion>;
 const messageView = z.object({ id: z.uuid(), role: z.enum(['user', 'assistant']), content: z.string(), createdAt: z.date(), model: z.string().nullable(), suggestions: z.array(suggestion) });
@@ -110,10 +111,16 @@ export const chatRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService; courses:
 
   app.get(
     '/conversations',
-    { config: anyRole, schema: { tags: ['chat'], querystring: z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }), response: { 200: z.object({ items: z.array(conversationView) }) } } },
+    { config: anyRole, schema: { tags: ['chat'], querystring: z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }), response: { 200: z.object({ items: z.array(conversationListItem) }) } } },
     async (req) => ({
       items: await db
-        .select({ id: conversations.id, kind: conversations.kind, title: conversations.title, updatedAt: conversations.updatedAt })
+        .select({
+          id: conversations.id,
+          kind: conversations.kind,
+          title: conversations.title,
+          updatedAt: conversations.updatedAt,
+          messageCount: sql<number>`(select count(*)::int from ${messages} m where m.conversation_id = ${conversations}.id)`,
+        })
         .from(conversations)
         .where(eq(conversations.ownerId, requireUser(req).id))
         .orderBy(desc(conversations.updatedAt))
@@ -136,6 +143,17 @@ export const chatRoutes: FastifyPluginAsyncZod<{ db: Db; ai: AiService; courses:
         conversation: c,
         items: rows.map((m) => ({ id: m.id, role: m.role as 'user' | 'assistant', content: m.content, createdAt: m.createdAt, model: (m.metadata.model as string | undefined) ?? null, suggestions: z.array(suggestion).catch([]).parse(m.metadata.suggestions ?? []) })),
       };
+    },
+  );
+
+  // Rename: owner only (404 otherwise); the title is plain text shown in lists.
+  app.patch(
+    '/conversations/:id',
+    { config: anyRole, schema: { tags: ['chat'], params: z.object({ id: z.uuid() }), body: z.object({ title: z.string().trim().min(1).max(80) }), response: { 200: conversationView } } },
+    async (req) => {
+      const c = await ownConversation(requireUser(req).id, req.params.id);
+      const [row] = await db.update(conversations).set({ title: req.body.title }).where(eq(conversations.id, c.id)).returning();
+      return must(row);
     },
   );
 
