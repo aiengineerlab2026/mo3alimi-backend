@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { examAttempts, exams, classCourses, classes, classStudents, courseMembers, courses, courseLessons, courseStaff, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, organizationTeachers, teachingParts, users } from '../../db/schema.js';
 import { evaluationText, loadEvaluations } from './lesson-evaluations.js';
@@ -6,6 +6,8 @@ import type { AuthUser } from '../../shared/http/access.js';
 import { discoverable } from '../courses/course-access.js';
 import { neutralizeCatalog } from './teacher-catalog.js';
 import { courseProgress, type ProgressFact } from './progress-blocks.js';
+import { examLines } from './exam-context.js';
+import { examMember, takeableExam } from '../exams/exam-access.js';
 
 const MAX_COURSES = 60;
 const MAX_PEOPLE = 100;
@@ -93,6 +95,7 @@ export async function loadPlatformContext(db: Db, user: Pick<AuthUser, 'id' | 'r
     if (!organizations.length) lines.push('  (none)');
     for (const s of organizations) lines.push(`  - ${field(s.name, 80)}: ${s.teachers} teacher(s)`);
   }
+  lines.push(...(await examLines(db, user)));
   return `<platform>\n${lines.join('\n')}\n</platform>`;
 }
 
@@ -120,7 +123,7 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     // Part counts by join + group (a correlated subquery here would resolve an unqualified "id" to the part's own id).
     ids.length
       ? db
-          .select({ id: courseLessons.id, courseId: courseLessons.courseId, title: courseLessons.title, parts: count(teachingParts.id) })
+          .select({ id: courseLessons.id, courseId: courseLessons.courseId, title: courseLessons.title, dueAt: courseLessons.dueAt, parts: count(teachingParts.id) })
           .from(courseLessons)
           .leftJoin(teachingParts, eq(teachingParts.lessonId, courseLessons.id))
           .where(inArray(courseLessons.courseId, ids))
@@ -188,6 +191,8 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     if (miscon.length) lines.push(`    tutor notes: ${miscon.map((x) => field(x, 100)).join('; ')}`);
   }
 
+  lines.push(...(await deadlineLines(db, userId, ids, mine, secs)));
+
   const ex = await db
     .select({ id: exerciseAssignments.id, title: exercises.title, course: courses.title, status: exerciseAssignments.status, score: exerciseAssignments.score, answered: exerciseAssignments.currentIndex, completedAt: exerciseAssignments.completedAt, assignedAt: exerciseAssignments.createdAt, total: sql<number>`(select count(*)::int from ${exerciseQuestions} q where q.exercise_id = ${exercises.id})` })
     .from(exerciseAssignments)
@@ -241,3 +246,52 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
   }
   return lines;
 }
+
+const DAY = 86_400_000;
+const MAX_DEADLINES = 20;
+
+/**
+ * Deadlines still ahead of the learner, soonest first, with today's date so the assistant can plan their day:
+ * lessons not finished yet (their course position decides done) and exams they may still take. Overdue ones (up to 30
+ * days) come first. Every query is scoped to the learner: their memberships and the exams they may take.
+ */
+async function deadlineLines(
+  db: Db,
+  userId: string,
+  courseIds: string[],
+  sessions: { courseId: string; title: string; sessionId: string | null; status: string | null; lessonId: string | null }[],
+  lessons: { id: string; courseId: string; title: string; dueAt: Date | null }[],
+): Promise<string[]> {
+  const now = Date.now();
+  const items: { at: Date; text: string }[] = [];
+  for (const id of courseIds) {
+    const m = sessions.find((x) => x.courseId === id && x.sessionId) ?? sessions.find((x) => x.courseId === id);
+    if (!m || m.status === 'finished') continue;
+    const inCourse = lessons.filter((l) => l.courseId === id);
+    const here = inCourse.findIndex((l) => l.id === m.lessonId);
+    inCourse.forEach((l, i) => {
+      if (!l.dueAt || (m.sessionId && here >= 0 && i < here)) return; // already learned
+      items.push({ at: l.dueAt, text: `finish lesson ${i + 1} "${field(l.title, 80)}" of course "${field(m.title, 80)}" (${i === here ? 'in progress' : 'not started'})` });
+    });
+  }
+  const open = await db
+    .select({ id: exams.id, title: exams.title, dueAt: exams.dueAt, course: courses.title })
+    .from(exams)
+    .leftJoin(courseMembers, examMember(userId))
+    .leftJoin(courses, eq(courses.id, exams.courseId))
+    .where(and(takeableExam(userId), isNotNull(exams.dueAt), sql`${exams.dueAt} > now() - interval '30 days'`, sql`not exists (select 1 from ${examAttempts} a where a.exam_id = ${exams.id} and a.student_id = ${userId} and a.status <> 'in_progress')`))
+    .limit(MAX_DEADLINES);
+  for (const e of open) if (e.dueAt) items.push({ at: e.dueAt, text: `take the exam "${field(e.title, 100)}"${e.course ? ` of course "${field(e.course, 80)}"` : ''}` });
+
+  const today = new Date(now).toISOString().slice(0, 10);
+  const when = (at: Date) => {
+    const days = Math.round((Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate()) - Date.parse(today)) / DAY);
+    return days < 0 ? `overdue by ${-days} day(s)` : days === 0 ? 'due today' : days === 1 ? 'due tomorrow' : `in ${days} days`;
+  };
+  const shown = items.filter((x) => x.at.getTime() > now - 30 * DAY).sort((a, b) => a.at.getTime() - b.at.getTime()).slice(0, MAX_DEADLINES);
+  const lines = [`Today is ${today} (${new Date(now).toLocaleDateString('en', { weekday: 'long', timeZone: 'UTC' })}, UTC). Your deadlines, soonest first:`];
+  if (!shown.length) lines.push('  (no deadlines)');
+  for (const x of shown) lines.push(`  - ${x.at.toISOString().slice(0, 16).replace('T', ' ')} UTC, ${when(x.at)}: ${x.text}`);
+  return lines;
+}
+

@@ -19,7 +19,7 @@ export const publicUser = z.object({
 export type PublicUser = z.infer<typeof publicUser>;
 
 export const registerBody = z.object({
-  role: z.enum(['teacher', 'student', 'organization']), // admins are never self-registered
+  role: z.enum(['teacher', 'student']), // admins are never self-registered; ponytail: organization sign-up off for now, add it back here to reopen
   username,
   email: z.email().trim().toLowerCase().max(254),
   displayName: z.string().trim().min(1).max(80),

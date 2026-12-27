@@ -3,7 +3,7 @@ import type { Role } from '../../shared/http/access.js';
 import { randomUUID } from 'node:crypto';
 import { and, asc, count, desc, eq, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
-import { courseDocuments, courseImages, courseInvites, courseMembers, courses, courseLessons, learningResults, learningSessions, lessonEvaluations, lessonReferences, teachingParts, users } from '../../db/schema.js';
+import { courseDocuments, courseImages, courseInvites, courseMembers, courses, courseLessons, examQuestions, exams, learningResults, learningSessions, lessonEvaluations, lessonReferences, teachingParts, users } from '../../db/schema.js';
 import { currentRating, type Rating } from './evaluation.js';
 import { audit } from '../../shared/audit.js';
 import { notify } from '../../shared/notify.js';
@@ -326,6 +326,25 @@ export function createCommunityService(db: Db) {
       return { items };
     },
 
+    /**
+     * The learner's completion certificate: only their own, only for a course they belong to and finished as a student.
+     * ponytail: derived from the finished session (its id is the certificate number), not stored; a table if certificates need revoking or public verification.
+     */
+    async certificate(user: User, courseId: string) {
+      const [row] = await db
+        .select({ id: learningSessions.id, completedAt: learningSessions.updatedAt, course: courses.title, publisher: users.displayName })
+        .from(learningSessions)
+        .innerJoin(courseMembers, and(eq(courseMembers.courseId, learningSessions.courseId), eq(courseMembers.userId, user.id)))
+        .innerJoin(courses, eq(courses.id, learningSessions.courseId))
+        .innerJoin(users, eq(users.id, courses.ownerId))
+        .where(and(eq(learningSessions.courseId, courseId), eq(learningSessions.userId, user.id), eq(learningSessions.kind, 'student'), eq(learningSessions.status, 'finished')))
+        .limit(1);
+      if (!row) throw notFound();
+      const [me] = await db.select({ name: users.displayName }).from(users).where(eq(users.id, user.id)).limit(1);
+      const [lessons] = await db.select({ n: count() }).from(courseLessons).where(eq(courseLessons.courseId, courseId));
+      return { number: row.id.slice(0, 8).toUpperCase(), learner: me?.name ?? '', course: row.course, publisher: row.publisher, lessons: lessons?.n ?? 0, completedAt: row.completedAt };
+    },
+
     async setLearningVisible(user: User, courseId: string, profileVisible: boolean) {
       const [row] = await db.update(courseMembers).set({ profileVisible }).where(and(eq(courseMembers.courseId, courseId), eq(courseMembers.userId, user.id))).returning({ id: courseMembers.courseId });
       if (!row) throw notFound();
@@ -411,16 +430,29 @@ export function createCommunityService(db: Db) {
           return JSON.parse(s) as T;
         };
         const lessons = await tx.select().from(courseLessons).where(eq(courseLessons.courseId, c.id)).orderBy(asc(courseLessons.position));
+        const lessonMap = new Map<string, string>();
         for (const s of lessons) {
           const [ns] = await tx
             .insert(courseLessons)
-            .values({ ...withoutIdentity(s), courseId: id, draftPlan: null, lastError: null, autoAssessment: false, status: s.status === 'generating' || s.status === 'review' || s.status === 'failed' ? (s.generatedAt ? 'ready' : 'draft') : s.status })
+            .values({ ...withoutIdentity(s), courseId: id, dueAt: null, draftPlan: null, lastError: null, autoAssessment: false, status: s.status === 'generating' || s.status === 'review' || s.status === 'failed' ? (s.generatedAt ? 'ready' : 'draft') : s.status })
             .returning({ id: courseLessons.id });
           const sid = must(ns).id;
+          lessonMap.set(s.id, sid);
           const parts = await tx.select().from(teachingParts).where(eq(teachingParts.lessonId, s.id));
           if (parts.length) await tx.insert(teachingParts).values(parts.map((p) => ({ ...withoutIdentity(p), lessonId: sid, visuals: remap(p.visuals) })));
           const refs = await tx.select().from(lessonReferences).where(eq(lessonReferences.lessonId, s.id));
           if (refs.length) await tx.insert(lessonReferences).values(refs.map((r, i) => ({ lessonId: sid, documentId: must(docMap.get(r.documentId)), fromUnit: r.fromUnit, toUnit: r.toUnit, showDuringExplanation: r.showDuringExplanation, createdAt: inOrder(i) })));
+        }
+        // The course's published exams come along as the clone's drafts, linked to the copied lessons.
+        // ponytail: copied here, in the clone's transaction, rather than through the exams service (which has no tx API).
+        const linked = await tx.select().from(exams).where(and(eq(exams.courseId, c.id), eq(exams.status, 'published')));
+        for (const e of linked) {
+          const [ne] = await tx
+            .insert(exams)
+            .values({ ownerId: user.id, courseId: id, lessonId: e.lessonId ? (lessonMap.get(e.lessonId) ?? null) : null, title: e.title, description: e.description, language: e.language, totalMarks: e.totalMarks, timeLimitMinutes: e.timeLimitMinutes, maxAttempts: e.maxAttempts, sourceExamId: e.id })
+            .returning({ id: exams.id });
+          const qs = await tx.select().from(examQuestions).where(eq(examQuestions.examId, e.id));
+          if (qs.length) await tx.insert(examQuestions).values(qs.map((q) => ({ position: q.position, type: q.type, prompt: q.prompt, marks: q.marks, options: q.options, correctOptionId: q.correctOptionId, pairs: q.pairs, shuffle: q.shuffle, expectedAnswer: q.expectedAnswer, rubric: q.rubric, topic: q.topic, source: q.source, examId: must(ne).id, lessonId: q.lessonId ? (lessonMap.get(q.lessonId) ?? null) : null })));
         }
         return { id };
       });

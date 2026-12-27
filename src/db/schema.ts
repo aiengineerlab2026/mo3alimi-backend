@@ -258,6 +258,8 @@ export const courseLessons = app
       // Extra AI questions a learner may ask in this lesson (not counting CHECK / scored answers).
       askLimit: integer('ask_limit').notNull().default(20),
       narrationVoice: text('narration_voice'), // null = the course's voice
+      // Optional: when learners should have finished this lesson (shown to them and used by the assistant to plan their day).
+      dueAt: timestamp('due_at', { withTimezone: true }),
       generatedAt: timestamp('generated_at', { withTimezone: true }),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -962,6 +964,8 @@ export const exams = app
       courseId: uuid('course_id').references(() => courses.id, { onDelete: 'set null' }),
       lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'set null' }),
       title: text('title').notNull(),
+      // What the exam covers, in the teacher's words; the AI writes questions from it.
+      description: text('description').notNull().default(''),
       language: text('language').$type<'ar' | 'en'>().notNull().default('en'),
       totalMarks: integer('total_marks').notNull(),
       status: text('status').$type<'draft' | 'published'>().notNull().default('draft'),
@@ -972,7 +976,7 @@ export const exams = app
       recipients: jsonb('recipients').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
       generating: boolean('generating').notNull().default(false),
       // The teacher's latest AI request (what to generate), read by the background job.
-      aiRequest: jsonb('ai_request').$type<{ instruction: string; count: number; types: string[] } | null>(),
+      aiRequest: jsonb('ai_request').$type<{ instruction: string; count: number; types: string[]; pool?: number; documentIds?: string[] } | null>(),
       lastError: text('last_error'),
       // The library exam this one was cloned from.
       sourceExamId: uuid('source_exam_id'),

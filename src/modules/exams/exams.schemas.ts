@@ -33,13 +33,16 @@ export type QuestionInput = z.output<typeof questionInput>;
 
 export const createExamBody = z.object({
   title: text(160).min(2),
+  description: text(2000).default(''),
   totalMarks: z.number().int().min(1).max(1000),
   language: lang.optional(),
   courseId: z.uuid().nullable().default(null),
   lessonId: z.uuid().nullable().default(null),
+  dueAt: z.coerce.date().nullable().default(null),
 });
 export const updateExamBody = z.object({
   title: text(160).min(2).optional(),
+  description: text(2000).optional(),
   totalMarks: z.number().int().min(1).max(1000).optional(),
   language: lang.optional(),
   courseId: z.uuid().nullable().optional(),
@@ -49,11 +52,17 @@ export const updateExamBody = z.object({
   maxAttempts: z.number().int().min(1).max(20).optional(),
   recipients: z.array(z.uuid()).max(500).optional(),
 });
-export const generateBody = z.object({
-  instruction: text(2000).min(3),
-  count: z.number().int().min(1).max(10).default(5),
-  types: z.array(z.enum(QUESTION_TYPES)).min(1).max(3).default(['multiple_choice', 'free_text']),
-});
+export const generateBody = z
+  .object({
+    instruction: text(2000).min(3),
+    count: z.number().int().min(1).max(20).default(5),
+    types: z.array(z.enum(QUESTION_TYPES)).min(1).max(3).default(['multiple_choice', 'free_text']),
+    /** Write this many, then keep `count` of them picked at random. */
+    pool: z.number().int().min(1).max(30).optional(),
+    /** The course's reference documents to ground the questions in (RAG). */
+    documentIds: z.array(z.uuid()).max(5).default([]),
+  })
+  .refine((b) => b.pool === undefined || b.pool >= b.count, { path: ['pool'], error: 'The pool must hold at least the number of questions kept' });
 export const orderBody = z.object({ ids: z.array(z.uuid()).min(1).max(MAX_QUESTIONS) });
 export const answerBody = z.object({ answer: z.union([z.string().max(8000), z.array(z.number().int().min(-1).max(7)).max(8)]).nullable() }); // matching: -1 = left not matched yet
 export const overrideBody = z.object({ marks: z.number().min(0).max(1000), feedback: text(2000).optional(), reason: text(500).default('') });
@@ -75,7 +84,7 @@ export const generatedQuestions = z.object({
       }),
     )
     .min(1)
-    .max(10),
+    .max(30),
 });
 export const gradeOutput = z.object({ marks: z.number().min(0), feedback: z.string().min(1).max(1200) });
 
@@ -104,6 +113,7 @@ export const teacherQuestion = z.object({
 export const examView = z.object({
   id: z.uuid(),
   title: z.string(),
+  description: z.string(),
   language: lang,
   totalMarks: z.number().int(),
   marksUsed: z.number().int(),
@@ -129,6 +139,7 @@ export const examListItem = z.object({
   title: z.string(),
   status,
   courseTitle: z.string().nullable(),
+  lessonId: z.uuid().nullable(),
   totalMarks: z.number().int(),
   questions: z.number().int(),
   dueAt: z.date().nullable(),
@@ -183,6 +194,7 @@ export const myExam = z.object({
   id: z.uuid(),
   title: z.string(),
   courseTitle: z.string().nullable(),
+  lessonId: z.uuid().nullable(),
   totalMarks: z.number().int(),
   questions: z.number().int(),
   dueAt: z.date().nullable(),

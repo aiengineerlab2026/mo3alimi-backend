@@ -302,6 +302,20 @@
       "when": 1798315272729,
       "tag": "0042_exercise_auto_assign",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1798370704944,
+      "tag": "0043_exam_description",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1798383296162,
+      "tag": "0044_lesson_due",
+      "breakpoints": true
     }
   ]
 }

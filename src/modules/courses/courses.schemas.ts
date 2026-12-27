@@ -121,6 +121,7 @@ export const updateLessonBody = z.object({
   summary: text(2000).optional(),
   askLimit: askLimitField.optional(),
   narrationVoice: narrationVoice.nullable().optional(), // null = use the course's voice
+  dueAt: z.coerce.date().nullable().optional(), // null = no deadline
 });
 
 export const reorderBody = z.object({ ids: z.array(z.uuid()).min(1).max(200) });
@@ -238,6 +239,7 @@ export const lessonView = z.object({
   phase: z.string().nullable().optional(), // generation phase while status = generating
   askLimit: z.number().int(),
   narrationVoice: z.string().nullable(),
+  dueAt: z.date().nullable(),
   references: z.array(z.object({ documentId: z.uuid(), fromUnit: z.number().int(), toUnit: z.number().int(), showDuringExplanation: z.boolean() })),
   partCount: z.number().int(),
   updatedAt: z.date(),

@@ -22,7 +22,7 @@ export interface CatalogCourse {
 }
 
 /** Keeps untrusted titles/descriptions from closing the catalog block. */
-export const neutralizeCatalog = (s: string) => s.replace(/<\/?\s*(catalog|students|excerpt|reference_documents|teacher_request|target_audience|course)/gi, '‹$1');
+export const neutralizeCatalog = (s: string) => s.replace(/<\/?\s*(catalog|platform|students|excerpt|reference_documents|teacher_request|target_audience|course)/gi, '‹$1');
 
 const clip = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max)}…`);
 const field = (s: string, max: number) => neutralizeCatalog(clip(s.replace(/\s+/g, ' ').trim(), max));

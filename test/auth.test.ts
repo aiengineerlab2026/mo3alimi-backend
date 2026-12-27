@@ -26,11 +26,10 @@ describe('auth', () => {
     await app.close();
   });
 
-  it('registers an organization account', async () => {
+  it('refuses organization sign-up for now', async () => {
     const app = await makeApp();
     const res = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { ...reg, role: 'organization' } });
-    expect(res.statusCode).toBe(201);
-    expect(res.json<{ user: { role: string } }>().user.role).toBe('organization');
+    expect(res.statusCode).toBe(400);
     await app.close();
   });
 

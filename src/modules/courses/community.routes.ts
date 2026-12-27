@@ -146,6 +146,11 @@ export const communityRoutes: FastifyPluginAsyncZod<{ community: CommunityServic
     { config: anyone, schema: { tags, response: { 200: z.object({ items: z.array(courseCard.extend({ profileVisible: z.boolean(), progress })) }) } } },
     (req) => community.myLearning(requireUser(req)),
   );
+  app.get(
+    '/me/certificates/:id',
+    { config: anyone, schema: { tags, params: idParam, response: { 200: z.object({ number: z.string(), learner: z.string(), course: z.string(), publisher: z.string(), lessons: z.number().int(), completedAt: z.date() }) } } },
+    (req) => community.certificate(requireUser(req), req.params.id),
+  );
   app.patch('/me/learning/:id', { config: anyone, schema: { tags, params: idParam, body: z.object({ profileVisible: z.boolean() }) } }, async (req, reply) => {
     await community.setLearningVisible(requireUser(req), req.params.id, req.body.profileVisible);
     return reply.code(204).send();

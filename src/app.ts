@@ -132,7 +132,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   const tutoring = createTutoringService(db, ai, courses, videos);
   const exercises = createExercisesService(db, ai, queue, (user, courseId, query, k) => courses.retrieveForCourse(user, courseId, query, k));
   await queue.register(EXERCISE_JOB, ({ id }) => exercises.runGeneration(id));
-  const exams = createExamsService(db, ai, queue);
+  const exams = createExamsService(db, ai, queue, (user, courseId, documentIds, query) => courses.retrieveFromDocuments(user, courseId, documentIds, query));
   await queue.register(EXAM_GENERATE_JOB, ({ id }) => exams.runGeneration(id));
   await queue.register(EXAM_GRADE_JOB, ({ id }) => exams.runGrading(id));
 

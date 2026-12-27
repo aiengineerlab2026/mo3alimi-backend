@@ -1,0 +1,1 @@
+ALTER TABLE "app"."exams" ADD COLUMN "description" text DEFAULT '' NOT NULL;

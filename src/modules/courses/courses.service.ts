@@ -428,6 +428,31 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     },
 
     /**
+     * Exam-generation RAG: the chunks of these documents nearest to the query, filtered by course and document in SQL
+     * before ranking. A document no lesson uses has no chunks, so its first pages' text stands in.
+     */
+    async retrieveFromDocuments(owner: Owner, courseId: string, documentIds: string[], query: string, k = 8) {
+      const c = await ownCourse(owner, courseId, 'teach');
+      const docs = await db.select({ id: courseDocuments.id, units: courseDocuments.units }).from(courseDocuments).where(and(eq(courseDocuments.courseId, c.id), inArray(courseDocuments.id, documentIds)));
+      if (!docs.length) return [];
+      const scope = and(eq(documentChunks.courseId, c.id), eq(documentChunks.embeddingModel, ai.embeddingModel()), inArray(documentChunks.documentId, docs.map((d) => d.id)));
+      const embedded = new Set((await db.selectDistinct({ id: documentChunks.documentId }).from(documentChunks).where(scope)).map((r) => r.id));
+      let found: string[] = [];
+      if (embedded.size) {
+        const [q] = await ai.embed({ userId: owner.id, feature: 'reference_retrieval' }, [query.slice(0, 4000)], 'query');
+        const rows = await db.execute<{ content: string }>(sql`
+          with scoped as materialized (select ${documentChunks.content} as content, ${documentChunks.embedding} as embedding from ${documentChunks} where ${scope})
+          select content from scoped
+          order by embedding operator(extensions.<=>) ${JSON.stringify(must(q))}::extensions.vector
+          limit ${k}`);
+        found = rows.rows.map((r) => r.content);
+      }
+      // ponytail: first 3 units of an unembedded document; embed on demand if teachers rely on whole books here.
+      const unindexed = docs.filter((d) => !embedded.has(d.id)).flatMap((d) => (d.units ?? []).slice(0, 3));
+      return [...found, ...unindexed].map((x) => neutralizeTags(x.slice(0, 2000)));
+    },
+
+    /**
      * Chat RAG for a learner: one vector query over the lesson reference ranges of every course they joined. Membership,
      * course and range filter the chunks inside the SQL, before ranking. ponytail: one OR per range, capped at 300 ranges.
      */
@@ -1060,9 +1085,11 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     async updateLesson(owner: Owner, lessonId: string, input: z.output<typeof updateLessonBody>) {
       const { lesson } = await ownLesson(owner, lessonId);
       if (lesson.status === 'generating') throw new AppError(409, 'LESSON_GENERATING', 'This lesson is being generated');
+      if (input.dueAt && input.dueAt.getTime() !== lesson.dueAt?.getTime() && input.dueAt.getTime() <= Date.now()) throw new AppError(400, 'DUE_IN_PAST', 'The deadline must be in the future');
       await db
         .update(courseLessons)
         .set({
+          ...(input.dueAt !== undefined && { dueAt: input.dueAt }),
           ...(input.title !== undefined && { title: input.title }),
           ...(input.targetAudience !== undefined && { targetAudience: input.targetAudience }),
           ...(input.audienceOverride !== undefined && { audienceOverride: input.audienceOverride }),

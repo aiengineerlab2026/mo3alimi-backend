@@ -1,0 +1,1 @@
+ALTER TABLE "app"."course_lessons" ADD COLUMN "due_at" timestamp with time zone;

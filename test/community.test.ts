@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { auditLogs, learningResults, llmSettings } from '../src/db/schema.js';
+import { auditLogs, courseMembers, examQuestions, exams, learningResults, learningSessions, llmSettings, users } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from '../src/modules/tutoring/tutoring.prompts.js';
 import { tagReader, toTags } from '../src/modules/chat/student-records.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, got, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
 
 resetDbBeforeEach();
 
@@ -101,9 +101,20 @@ describe('admin library and duplication', () => {
       expect((await app.inject({ method: 'POST', url: `/api/v1/courses/${src.id}/duplicate`, headers: who })).statusCode).toBe(403);
     }
 
+    // The course's published exam (linked to its lesson) comes along; its draft does not.
+    const adminId = (await app.inject({ url: '/api/v1/auth/me', headers: h.admin })).json<{ id: string }>().id;
+    const [exam] = await db.insert(exams).values({ ownerId: adminId, courseId: src.id, lessonId: src.lessonId, title: 'Physics check', totalMarks: 4, status: 'published' }).returning({ id: exams.id });
+    await db.insert(examQuestions).values({ examId: got(exam).id, position: 0, type: 'free_text', prompt: 'What is force?', marks: 4, expectedAnswer: 'A push or pull', lessonId: src.lessonId });
+    await db.insert(exams).values({ ownerId: adminId, courseId: src.id, title: 'Unfinished', totalMarks: 4 });
     const copy = await app.inject({ method: 'POST', url: `/api/v1/courses/${src.id}/duplicate`, headers: h.sc });
     expect(copy.statusCode).toBe(201);
     const id = copy.json<{ id: string }>().id;
+    const copied = (await app.inject({ url: '/api/v1/exams', headers: h.sc })).json<{ items: { id: string; title: string; status: string; lessonId: string | null; questions: number }[] }>().items;
+    expect(copied).toEqual([expect.objectContaining({ title: 'Physics check', status: 'draft', questions: 1 })]);
+    const full = (await app.inject({ url: `/api/v1/exams/${got(copied[0]).id}`, headers: h.sc })).json<{ course: { id: string }; lesson: { id: string } | null; questions: { lessonId: string | null; expectedAnswer: string }[] }>();
+    expect(full.course.id).toBe(id);
+    expect(full.lesson?.id).not.toBe(src.lessonId); // the copied lesson
+    expect(full.questions[0]).toMatchObject({ lessonId: full.lesson?.id, expectedAnswer: 'A push or pull' });
     const mine = (await app.inject({ url: `/api/v1/courses/${id}`, headers: h.sc })).json<{ course: { visibility: string; sourceCourseId: string; title: string }; lessons: { id: string; partCount: number }[] }>();
     expect(mine.course).toMatchObject({ visibility: 'private', sourceCourseId: src.id, title: 'Admin physics' });
     expect(mine.lessons[0]?.partCount).toBe(3);
@@ -303,5 +314,26 @@ describe('profiles', () => {
     expect(own).toMatchObject({ own: true, headline: 'Physics teacher' });
     expect(own.teaches).toHaveLength(2);
     expect((await app.inject({ url: `/api/v1/profiles/${crypto.randomUUID()}`, headers: h.s1 })).statusCode).toBe(404);
+  });
+});
+
+describe('completion certificate', () => {
+  it('issues the certificate only to the learner who finished the course', async () => {
+    const { app, h, course } = await setup();
+    const c = await course(h.t1, 'Physics basics');
+    const idOf = async (u: string) => got((await db.select({ id: users.id }).from(users).where(eq(users.username, u)))[0]).id;
+    const [s1, s2] = [await idOf('student1'), await idOf('student2')];
+    await db.insert(courseMembers).values([{ courseId: c.id, userId: s1 }, { courseId: c.id, userId: s2 }]);
+    const [s] = await db.insert(learningSessions).values({ userId: s1, courseId: c.id, kind: 'student', lessonId: c.lessonId }).returning({ id: learningSessions.id });
+    const cert = (who: Record<string, string>) => app.inject({ url: `/api/v1/me/certificates/${c.id}`, headers: who });
+    expect((await cert(h.s1)).statusCode).toBe(404); // still learning
+    await db.update(learningSessions).set({ status: 'finished' }).where(eq(learningSessions.id, got(s).id));
+    const ok = await cert(h.s1);
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ learner: 'Lina Haddad', course: 'Physics basics', lessons: 1, number: got(s).id.slice(0, 8).toUpperCase() });
+    expect((await cert(h.s2)).statusCode).toBe(404); // a classmate who did not finish
+    expect((await cert(h.t1)).statusCode).toBe(404); // not a learner of it
+    await db.delete(courseMembers).where(eq(courseMembers.userId, s1));
+    expect((await cert(h.s1)).statusCode).toBe(404); // left the course
   });
 });
