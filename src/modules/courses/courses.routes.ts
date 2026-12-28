@@ -1,3 +1,4 @@
+import { lessonAssistantBody, lessonAssistantView } from './lesson-assistant.js';
 import type { FastifyReply } from 'fastify';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
@@ -26,6 +27,8 @@ import {
   lessonNotesView,
   putDraftBody,
   lessonDraftView,
+  partIndexParams,
+  writePartBody,
   tutorAdaptation,
   tutorBody,
   tutorFeedback,
@@ -72,6 +75,11 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     (req) => courses.listCourses(requireUser(req), req.query.limit, req.query.cursor),
   );
   const courseDetail = z.object({ course: courseView, lessons: z.array(lessonView) });
+  app.get(
+    '/courses/:id/certificate-stats',
+    { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ issued: z.number().int(), learning: z.number().int(), teacher: z.string() }) } } },
+    (req) => courses.certificateStats(requireUser(req), req.params.id),
+  );
   app.post('/courses/:id/save', { config: teacher, schema: { tags, params: idParam, response: { 200: courseDetail } } }, (req) => courses.saveCourse(requireUser(req), req.params.id, req.ip));
   app.post(
     '/courses/:id/publish',
@@ -119,6 +127,12 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
       schema: { tags, params: imageParams, headers: z.object({ 'content-type': z.literal('application/octet-stream') }), body: z.instanceof(Buffer), response: { 200: courseImageView } },
     },
     (req) => courses.putImage(requireUser(req), req.params.id, req.params.slot, req.body),
+  );
+  // Before a course exists (new-course form "Suggest with AI"): returns the image, stores nothing. Costs an AI image call.
+  app.post(
+    '/courses/image-preview/:slot',
+    { config: { ...teacher, rateLimit: { max: 6, timeWindow: '1 minute' } }, schema: { tags, params: z.object({ slot: z.enum(COURSE_IMAGE_SLOTS) }), body: recommendAudienceBody } },
+    async (req, reply) => imageReply(reply, await courses.previewImage(requireUser(req), req.params.slot, req.body)),
   );
   app.post(
     '/courses/:id/images/:slot/generate',
@@ -221,6 +235,30 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     '/lessons/:id/diagrams/:diagramId',
     { config: teacher, schema: { tags, params: diagramParams, response: { 200: lessonDetail } } },
     (req) => courses.deleteDiagram(requireUser(req), req.params.id, req.params.diagramId),
+  );
+  app.post(
+    '/lessons/:id/parts/write',
+    {
+      config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } },
+      schema: { tags, params: idParam, body: writePartBody, response: { 201: teacherPartView } },
+    },
+    async (req, reply) => reply.code(201).send(await courses.writePart(requireUser(req), req.params.id, req.body)),
+  );
+  app.post(
+    '/lessons/:id/assistant',
+    {
+      config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } },
+      schema: { tags, params: idParam, body: lessonAssistantBody, response: { 200: lessonAssistantView } },
+    },
+    (req) => courses.assistant(requireUser(req), req.params.id, req.body),
+  );
+  app.post(
+    '/lessons/:id/parts/:index/regenerate',
+    {
+      config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } },
+      schema: { tags, params: partIndexParams, response: { 200: lessonDetail } },
+    },
+    (req) => courses.regeneratePart(requireUser(req), req.params.id, req.params.index),
   );
   app.post(
     '/lessons/:id/diagrams/:diagramId/regenerate',

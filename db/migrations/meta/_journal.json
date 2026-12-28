@@ -316,6 +316,13 @@
       "when": 1798383296162,
       "tag": "0044_lesson_due",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1798488926142,
+      "tag": "0045_course_certificate",
+      "breakpoints": true
     }
   ]
 }

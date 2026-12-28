@@ -210,6 +210,8 @@ export const courses = app
       visibility: text('visibility').$type<'private' | 'public'>().notNull().default('private'), // private | public
       // Listed on the owner's profile page.
       profileVisible: boolean('profile_visible').notNull().default(false),
+      // Completion certificate design (CERTIFICATE_TEMPLATES), or 'none' when the course gives no certificate.
+      certificate: text('certificate').$type<'none' | 'classic' | 'modern' | 'minimal' | 'playful' | 'bilingual' | 'heritage'>().notNull().default('classic'),
       // The admin course this one was duplicated from (null when original or the source was deleted).
       sourceCourseId: uuid('source_course_id').references((): AnyPgColumn => courses.id, { onDelete: 'set null' }),
       createdAt: createdAt(),

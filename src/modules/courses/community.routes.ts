@@ -1,6 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { RATINGS } from './evaluation.js';
+import { CERTIFICATE_TEMPLATES } from './courses.schemas.js';
 import { requireUser } from '../../shared/http/access.js';
 import type { CommunityService } from './community.service.js';
 
@@ -143,12 +144,12 @@ export const communityRoutes: FastifyPluginAsyncZod<{ community: CommunityServic
   });
   app.get(
     '/me/learning',
-    { config: anyone, schema: { tags, response: { 200: z.object({ items: z.array(courseCard.extend({ profileVisible: z.boolean(), progress })) }) } } },
+    { config: anyone, schema: { tags, response: { 200: z.object({ items: z.array(courseCard.extend({ profileVisible: z.boolean(), certificate: z.boolean(), progress })) }) } } },
     (req) => community.myLearning(requireUser(req)),
   );
   app.get(
     '/me/certificates/:id',
-    { config: anyone, schema: { tags, params: idParam, response: { 200: z.object({ number: z.string(), learner: z.string(), course: z.string(), publisher: z.string(), lessons: z.number().int(), completedAt: z.date() }) } } },
+    { config: anyone, schema: { tags, params: idParam, response: { 200: z.object({ number: z.string(), template: z.enum(CERTIFICATE_TEMPLATES), learner: z.string(), course: z.string(), publisher: z.string(), lessons: z.number().int(), completedAt: z.date() }) } } },
     (req) => community.certificate(requireUser(req), req.params.id),
   );
   app.patch('/me/learning/:id', { config: anyone, schema: { tags, params: idParam, body: z.object({ profileVisible: z.boolean() }) } }, async (req, reply) => {

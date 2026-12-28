@@ -58,8 +58,12 @@ const narrationVoice = z.enum(NARRATION_VOICES);
 export const ACCENTS = { ar: ['ar-XA', 'ar-EG'], en: ['en-US', 'en-GB', 'en-IN', 'en-AU'] } as const;
 const narrationAccent = z.enum(['', ...ACCENTS.ar, ...ACCENTS.en]);
 
-export const createCourseBody = z.object({ title: text(160).min(2), language: lang, description: text(2000).default(''), grade: text(40).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
-export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), grade: text(40).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional(), visibility: z.enum(['private', 'public']).optional(), profileVisible: z.boolean().optional() });
+/** Completion certificate designs a course can award; 'none' = no certificate. */
+export const CERTIFICATE_TEMPLATES = ['none', 'classic', 'modern', 'minimal', 'playful', 'bilingual', 'heritage'] as const;
+const certificate = z.enum(CERTIFICATE_TEMPLATES);
+
+export const createCourseBody = z.object({ certificate: certificate.default('classic'), title: text(160).min(2), language: lang, description: text(2000).default(''), grade: text(40).default(''), audience: courseAudience, aiLogo: z.boolean().default(false), aiBanner: z.boolean().default(false) });
+export const updateCourseBody = z.object({ title: text(160).min(2).optional(), language: lang.optional(), description: text(2000).optional(), grade: text(40).optional(), audience: courseAudience.optional(), narrationVoice: narrationVoice.optional(), narrationAccent: narrationAccent.optional(), visibility: z.enum(['private', 'public']).optional(), profileVisible: z.boolean().optional(), certificate: certificate.optional() });
 export const recommendAudienceBody = z.object({ title: text(160).default(''), description: text(2000).default(''), targetAudience: text(500).min(3) });
 
 /** general = no documents; the other two ground generation in the selected document ranges. */
@@ -118,6 +122,7 @@ export const updateLessonBody = z.object({
   targetAudience: lessonAudience.optional(),
   audienceOverride: audienceOverride.optional(),
   description: text(6000).optional(),
+  teacherStory: text(4000).optional(),
   summary: text(2000).optional(),
   askLimit: askLimitField.optional(),
   narrationVoice: narrationVoice.nullable().optional(), // null = use the course's voice
@@ -207,6 +212,7 @@ export const courseView = z.object({
   status: z.string(),
   visibility: z.enum(['private', 'public']),
   profileVisible: z.boolean(),
+  certificate: z.enum(CERTIFICATE_TEMPLATES),
   sourceCourseId: z.uuid().nullable(),
   lessonCount: z.number().int(),
   /** When the logo last changed (cache key), or null when the course has none yet. */
@@ -226,6 +232,7 @@ export const lessonView = z.object({
   targetAudience: z.string(),
   audienceOverride: audienceOverride,
   description: z.string(),
+  teacherStory: z.string().default(''),
   sourceMode: z.string(),
   status: z.enum(['draft', 'generating', 'review', 'ready', 'failed']),
   summary: z.string(),
@@ -337,6 +344,7 @@ const genPart = z.object({
     .array(z.number().int().min(1).max(20))
     .max(4)
     .describe('1-based indexes of earlier interactive_question parts whose learner answers this part should be adapted to at lesson time. Empty when none.'),
+  concept: z.string().max(4).nullish().describe('The <storyline> concept id (e.g. "c2") this part teaches or, for a question, tests; null for the opening, a summary or a resource.'),
   diagramFocus: diagramFocusSchema
     .nullable()
     .default(null)
@@ -467,8 +475,20 @@ export const putDraftBody = z.preprocess(
 /** Step 1: the teaching storyline every part follows. */
 export const storylineSchema = z.object({
   scenario: z.string().min(1).max(1500).describe('The relatable problem or practical scenario that carries the whole lesson.'),
+  concepts: z
+    .array(
+      z.object({
+        id: z.string().regex(/^c\d{1,2}$/).describe('"c1", "c2", … in teaching order.'),
+        name: z.string().min(1).max(120),
+        idea: z.string().max(300).describe('The one idea a learner should take away, in a sentence.'),
+        buildsOn: z.array(z.string().regex(/^c\d{1,2}$/)).max(4).default([]).describe('Earlier concept ids this one needs.'),
+      }),
+    )
+    .max(14)
+    .default([])
+    .describe('The learning plan: the concepts this lesson teaches, one idea each, ordered from fundamentals to advanced; each needs only earlier concepts.'),
   beats: z
-    .array(z.object({ goal: z.string().min(1).max(300), why: z.string().max(300).describe('Why the learner needs this beat at this point.') }))
+    .array(z.object({ goal: z.string().min(1).max(300), why: z.string().max(300).describe('Why the learner needs this beat at this point.'), concept: z.string().max(4).nullable().default(null).describe('The concept id this beat teaches; null for the opening or the wrap-up.') }))
     .min(3)
     .max(14),
   questions: z.array(z.string().max(300)).max(4).describe('Questions to ask the learner only where the answer changes the explanation. May be empty.'),
@@ -489,12 +509,13 @@ export type Storyline = z.output<typeof storylineSchema>;
 export const storylineText = (s: Storyline) =>
   [
     `Scenario: ${s.scenario}`,
-    ...s.beats.map((b, i) => `${i + 1}. ${b.goal} (why: ${b.why})`),
+    ...s.concepts.map((c) => `Concept ${c.id}: ${c.name} — ${c.idea}${c.buildsOn.length ? ` (needs ${c.buildsOn.join(', ')})` : ''}`),
+    ...s.beats.map((b, i) => `${i + 1}. ${b.goal} (why: ${b.why})${b.concept ? ` [${b.concept}]` : ''}`),
     ...s.questions.map((q) => `Ask only if useful: ${q}`),
     ...s.visuals.map((v) => `Visual for beats ${v.beats.join(', ')}: ${v.kind} — ${v.purpose} (elements, in order: ${v.elements.join('; ') || '-'})`),
   ].join('\n');
 
-export const REVIEW_KINDS = ['continuity', 'quality', 'question_relevance', 'reference_accuracy', 'audience', 'visual_alignment'] as const;
+export const REVIEW_KINDS = ['continuity', 'structure', 'quality', 'question_relevance', 'reference_accuracy', 'audience', 'visual_alignment'] as const;
 /** Step 3: the reviewer's verdict; issues trigger one revision pass. */
 export const reviewSchema = z.object({
   ok: z.boolean(),
@@ -525,3 +546,25 @@ export const tutorFeedback = z.object({
   feedback: lessonText(2000),
   narration: lessonText(4000),
 });
+
+/** One rewritten part (text fields only; type, visuals and diagram focus are kept). */
+export const regeneratedPartSchema = z.preprocess(
+  (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    const o = { ...(raw as Record<string, unknown>) };
+    for (const k of ['question', 'options', 'correctOptionId', 'expectedAnswer', 'rubric', 'hint', 'correctFeedback', 'incorrectFeedback']) if (o[k] === undefined || o[k] === '') o[k] = null;
+    if (Array.isArray(o.options)) o.options = o.options.map((x: unknown, i: number) => (typeof x === 'string' ? { id: letterId(i), text: x } : x));
+    return o;
+  },
+  genPart.pick({ title: true, content: true, narration: true, question: true, options: true, correctOptionId: true, expectedAnswer: true, rubric: true, hint: true, correctFeedback: true, incorrectFeedback: true }),
+);
+/** A new part the AI writes from the teacher's description, optionally on one page of the lesson's material. */
+export const writePartBody = z.object({
+  description: text(2000).min(5),
+  type: z.enum(PART_TYPES),
+  /** 0-based index of the part it goes after; -1 = at the start, null = at the end. */
+  after: z.number().int().min(-1).max(99).nullable().default(null),
+  visual: z.object({ documentId: z.uuid(), unit: z.number().int().min(1).max(10_000) }).nullable().default(null),
+  attachmentRequired: z.boolean().default(false),
+});
+export const partIndexParams = z.object({ id: z.uuid(), index: z.coerce.number().int().min(0).max(99) });

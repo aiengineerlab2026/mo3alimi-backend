@@ -27,9 +27,10 @@ const PLAN = {
 const ADAPT = JSON.stringify({ content: 'Adapted for your bus ride', narration: 'Remember your bus ride?' });
 const FEEDBACK = JSON.stringify({ verdict: 'partial', feedback: 'Close: it is inertia, not a push', narration: 'Almost!' });
 
-async function setup(opts: { review?: string; tutorReply?: string; plan?: object } = {}) {
+async function setup(opts: { review?: string; tutorReply?: string; plan?: object; storyline?: string } = {}) {
   const provider = fakeProvider('gemini-flash', {
     review: opts.review,
+    storyline: opts.storyline,
     reply: (req) => {
       if (req.system === TUTOR_SYSTEM_PROMPT) return opts.tutorReply ?? (req.messages[0]?.content.includes('<task>feedback</task>') ? FEEDBACK : ADAPT);
       if (req.messages[0]?.content.includes('<review_issues>')) return JSON.stringify({ ...PLAN, title: 'Inertia revised' });
@@ -79,6 +80,24 @@ describe('lesson generation pipeline', () => {
     expect(calls[1]?.messages[0]?.content).toContain('Drops the bus scenario');
     const detail = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(detail.draft?.title).toBe('Inertia revised');
+  });
+
+  it('checks the draft against the learning plan and revises premature questions and missing prerequisites', async () => {
+    const storyline = JSON.stringify({
+      scenario: 'A bus stops suddenly.',
+      concepts: [{ id: 'c1', name: 'Motion', idea: 'Moving things keep moving.', buildsOn: [] }, { id: 'c2', name: 'Inertia', idea: 'Bodies resist changes in motion.', buildsOn: ['c1'] }],
+      beats: [{ goal: 'Hook', why: 'Why care', concept: null }, { goal: 'Motion', why: 'Base', concept: 'c1' }, { goal: 'Inertia', why: 'Core', concept: 'c2' }],
+      questions: [],
+    });
+    // Asks about inertia (c2) before teaching it, and teaches inertia before motion (c1).
+    const plan = { ...PLAN, parts: [part('introduction'), part('open_question', { concept: 'c2', question: 'Short answer on why riders lurch', expectedAnswer: 'inertia', rubric: 'inertia', interactionRequired: true }), part('concept', { concept: 'c2' }), part('concept', { concept: 'c1' }), part('summary')] };
+    const { provider } = await setup({ storyline, plan });
+    const calls = mainCalls(provider);
+    expect(calls[0]?.messages[0]?.content).toContain('Concept c2: Inertia — Bodies resist changes in motion. (needs c1)');
+    expect(calls).toHaveLength(2); // the review was ok; the plan check alone triggers the revision
+    const issues = calls[1]?.messages[0]?.content ?? '';
+    expect(issues).toContain('part 2 [structure]: This question tests "Inertia" before any part has taught it.');
+    expect(issues).toContain('part 3 [structure]: "Inertia" builds on "Motion", which has not been taught yet.');
   });
 
   it('keeps the draft when the storyline and review steps return invalid output', async () => {

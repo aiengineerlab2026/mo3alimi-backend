@@ -1,7 +1,7 @@
 import { accessOf, canTeach, discoverable } from './course-access.js';
 import type { Role } from '../../shared/http/access.js';
 import { randomUUID } from 'node:crypto';
-import { and, asc, count, desc, eq, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { Db } from '../../db/client.js';
 import { courseDocuments, courseImages, courseInvites, courseMembers, courses, courseLessons, examQuestions, exams, learningResults, learningSessions, lessonEvaluations, lessonReferences, teachingParts, users } from '../../db/schema.js';
 import { currentRating, type Rating } from './evaluation.js';
@@ -322,7 +322,7 @@ export function createCommunityService(db: Db) {
         .orderBy(desc(courseMembers.createdAt))
         .limit(200);
       const list = await cards(rows.map((r) => r.c));
-      const items = await Promise.all(rows.map(async (r, i) => ({ ...must(list[i]), profileVisible: r.profileVisible, progress: must((await progressOf(r.c.id, [user.id])).get(user.id)) })));
+      const items = await Promise.all(rows.map(async (r, i) => ({ ...must(list[i]), profileVisible: r.profileVisible, certificate: r.c.certificate !== 'none', progress: must((await progressOf(r.c.id, [user.id])).get(user.id)) })));
       return { items };
     },
 
@@ -332,17 +332,17 @@ export function createCommunityService(db: Db) {
      */
     async certificate(user: User, courseId: string) {
       const [row] = await db
-        .select({ id: learningSessions.id, completedAt: learningSessions.updatedAt, course: courses.title, publisher: users.displayName })
+        .select({ id: learningSessions.id, completedAt: learningSessions.updatedAt, course: courses.title, template: courses.certificate, publisher: users.displayName })
         .from(learningSessions)
         .innerJoin(courseMembers, and(eq(courseMembers.courseId, learningSessions.courseId), eq(courseMembers.userId, user.id)))
         .innerJoin(courses, eq(courses.id, learningSessions.courseId))
         .innerJoin(users, eq(users.id, courses.ownerId))
-        .where(and(eq(learningSessions.courseId, courseId), eq(learningSessions.userId, user.id), eq(learningSessions.kind, 'student'), eq(learningSessions.status, 'finished')))
+        .where(and(eq(learningSessions.courseId, courseId), eq(learningSessions.userId, user.id), eq(learningSessions.kind, 'student'), eq(learningSessions.status, 'finished'), ne(courses.certificate, 'none')))
         .limit(1);
       if (!row) throw notFound();
       const [me] = await db.select({ name: users.displayName }).from(users).where(eq(users.id, user.id)).limit(1);
       const [lessons] = await db.select({ n: count() }).from(courseLessons).where(eq(courseLessons.courseId, courseId));
-      return { number: row.id.slice(0, 8).toUpperCase(), learner: me?.name ?? '', course: row.course, publisher: row.publisher, lessons: lessons?.n ?? 0, completedAt: row.completedAt };
+      return { number: row.id.slice(0, 8).toUpperCase(), template: row.template, learner: me?.name ?? '', course: row.course, publisher: row.publisher, lessons: lessons?.n ?? 0, completedAt: row.completedAt };
     },
 
     async setLearningVisible(user: User, courseId: string, profileVisible: boolean) {

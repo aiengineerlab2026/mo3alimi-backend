@@ -133,6 +133,8 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   const exercises = createExercisesService(db, ai, queue, (user, courseId, query, k) => courses.retrieveForCourse(user, courseId, query, k));
   await queue.register(EXERCISE_JOB, ({ id }) => exercises.runGeneration(id));
   const exams = createExamsService(db, ai, queue, (user, courseId, documentIds, query) => courses.retrieveFromDocuments(user, courseId, documentIds, query));
+  // The lesson assistant sees the teacher's own exams on the lesson (list is filtered by owner id; the role is unused there).
+  courses.hooks.examsOfLesson = async (owner, lessonId) => (await exams.list({ id: owner.id, role: 'teacher' })).items.filter((e) => e.lessonId === lessonId);
   await queue.register(EXAM_GENERATE_JOB, ({ id }) => exams.runGeneration(id));
   await queue.register(EXAM_GRADE_JOB, ({ id }) => exams.runGrading(id));
 

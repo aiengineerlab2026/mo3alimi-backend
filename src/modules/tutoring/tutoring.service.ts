@@ -1,5 +1,5 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { LessonDiagram } from '../courses/diagrams.js';
 import type { Db } from '../../db/client.js';
 import { learningMessages, learningResults, learningSessions, learningVideoProgress, lessonEvaluations } from '../../db/schema.js';
@@ -13,8 +13,9 @@ import { plainMath } from '../courses/plain-math.js';
 import { partMessage } from '../courses/speech-script.js';
 import { languageVariety } from '../courses/lesson-generation-prompts.js';
 import { IMAGE_MIME, imageKind, MAX_IMAGE_BYTES } from '../courses/references.js';
-import { TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
-import { learnerMemory, MAX_ATTEMPTS, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
+import { QUESTION_VARIANT_SYSTEM_PROMPT, TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
+import { QUESTION_TYPES } from '../courses/courses.schemas.js';
+import { learnerMemory, MAX_ATTEMPTS, questionVariantOutput, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
 
 /** The signed-in user; `displayName` is only used to personalise what is shown, never sent to the model. */
 type Owner = { id: string; displayName?: string };
@@ -36,6 +37,20 @@ const PART_DONE = { ar: 'انتهت معاينة هذا الجزء.', en: 'That 
 const VIDEO = { ar: 'شاهد هذا الفيديو القصير قبل أن ننتقل.', en: 'Watch this short video before we move on.' };
 /** Watching this share of a video counts as completing it (people skip end credits). */
 const COMPLETE_SHARE = 0.9;
+/** One is picked at random per question variant, so learners (and repeated previews) see different questions. */
+const pick = <T,>(xs: readonly T[]) => xs[Math.floor(Math.random() * xs.length)] as T;
+/** Question kinds rotated per variant, within what each part type's answer controls support. */
+const QUESTION_FORMATS: Partial<Record<string, readonly string[]>> = {
+  multiple_choice: [
+    'standard: one direct question about the idea',
+    'scenario-based: a short new situation from the lesson scenario; the learner picks what applies',
+    'matching: the stem lists 2–3 terms and 2–3 meanings (or steps and situations); each option is one complete pairing such as "1-B, 2-A, 3-C", exactly one right',
+  ],
+  open_question: ['short answer: one specific fact, reason or step, in a sentence', 'scenario-based: apply the idea to a short new situation, in a sentence or two'],
+  exercise: ['practice: a small worked task on the idea with a short answer', 'scenario-based: a short new situation to solve with the idea'],
+  checkpoint: ['short answer: one specific fact, reason or step, in a sentence', 'scenario-based: apply the idea to a short new situation, in a sentence or two'],
+};
+const ANGLES = ['an everyday scenario', 'a short case from work or school', 'applying the idea to a new example', 'choosing between two options', 'spotting a mistake in a claim', 'predicting what happens next', 'explaining why, in their own words'] as const;
 const CHECK = { ar: 'هل الفكرة واضحة؟', en: 'Is that clear?' };
 
 /**
@@ -154,25 +169,77 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   const focusOf = (p: LearningPart | undefined): Highlight | null =>
     p?.diagramFocus ? { diagramId: p.diagramFocus.diagramId, nodes: p.diagramFocus.nodes, edges: p.diagramFocus.edges, cues: p.diagramFocus.cues.map(({ at, nodes, edges }) => ({ at, nodes, edges })) } : null;
 
-  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; clientTurnId?: string }) {
-    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }) };
+  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; variant?: Variant | null; clientTurnId?: string }) {
+    // `variant` carries the answer key: it is read back only by livePart(), never by the session view.
+    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }), ...(m.variant && { variant: m.variant }) };
     const highlights = Object.keys(extra).length ? { ...(m.highlights ?? {}), ...extra } : (m.highlights ?? null);
     await db.insert(learningMessages).values({ sessionId: s.id, lessonId: s.lessonId, partIndex: s.partIndex, role: m.role, text: m.text, highlights, clientTurnId: m.clientTurnId ?? null });
   }
 
-  async function present(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, ctx: Context) {
+  /**
+   * Question parts hold the teacher's description of what to ask; each time one is presented the model writes a fresh
+   * question from it. Validated output only; on any failure the stored question is used as written.
+   */
+  async function writeVariant(owner: Owner, ctx: Context, p: LearningPart, memory: LearnerMemory): Promise<Variant | null> {
+    if (!QUESTION_TYPES.has(p.type) || !p.question) return null;
+    const formats = QUESTION_FORMATS[p.type] ?? [];
+    const content = [
+      `<question_type>${p.type}</question_type>`,
+      formats.length ? `<question_format>${pick(formats)}</question_format>` : '',
+      ctx.lesson.objectives.length ? `<lesson_objectives>\n${ctx.lesson.objectives.map((o) => neutralize(o, 200)).join('\n')}\n</lesson_objectives>` : '',
+      // Adaptive: aim at this learner's open misconceptions; don't re-test what they have already shown.
+      `<learner_memory>\nunderstood: ${memory.understood.map((x) => neutralize(x, 160)).join('; ') || '-'}\nmisconceptions: ${memory.misconceptions.map((x) => neutralize(x, 160)).join('; ') || '-'}\n</learner_memory>`,
+      `<question_brief>${neutralize(p.question, 1000)}</question_brief>`,
+      `<part_title>${neutralize(p.title, 200)}</part_title>`,
+      `<part_content>\n${neutralize(p.content, 3000)}\n</part_content>`,
+      `<angle>${pick(ANGLES)}</angle>`,
+      ctx.audience,
+      `<reply_language>${ctx.course.language === 'ar' ? 'Arabic' : 'English'}</reply_language>`,
+    ].filter(Boolean)
+      .join('\n');
+    try {
+      const out = await ai.generateObject(
+        { userId: owner.id, feature: 'tutor_question' },
+        { system: QUESTION_VARIANT_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.9, maxOutputTokens: ctx.course.language === 'ar' ? 1500 : 800 },
+        questionVariantOutput,
+      );
+      if ((p.type === 'multiple_choice') !== !!out.options) return null;
+      const options = out.options?.map((text, i) => ({ id: String.fromCharCode(97 + i), text })) ?? null;
+      return { question: out.question, options, correctOptionId: options?.[out.correctOption ?? -1]?.id ?? null, expectedAnswer: p.type === 'interactive_question' ? null : out.expectedAnswer };
+    } catch {
+      return null; // ponytail: silent fallback to the stored question; surface a teacher notice if variants fail often
+    }
+  }
+
+  /** The current part as this session asked it: with the question variant it was given, if any. */
+  async function livePart(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, ctx: Context): Promise<LearningPart | undefined> {
     const p = ctx.parts[s.partIndex];
-    if (!p) return;
+    if (!p || !QUESTION_TYPES.has(p.type)) return p;
+    const [m] = await db
+      .select({ h: learningMessages.highlights })
+      .from(learningMessages)
+      .where(and(eq(learningMessages.sessionId, s.id), eq(learningMessages.lessonId, s.lessonId), eq(learningMessages.partIndex, s.partIndex), sql`${learningMessages.highlights} -> 'variant' is not null`))
+      .orderBy(desc(learningMessages.createdAt), desc(learningMessages.id))
+      .limit(1);
+    const v = storedVariant.safeParse(m?.h?.variant);
+    return v.success ? { ...p, ...v.data } : p;
+  }
+
+  async function present(owner: Owner, s: Pick<Session, 'id' | 'lessonId' | 'partIndex' | 'memory'>, ctx: Context) {
+    const stored = ctx.parts[s.partIndex];
+    if (!stored) return;
+    const variant = await writeVariant(owner, ctx, stored, learnerMemory.parse(s.memory));
+    const p = variant ? { ...stored, ...variant } : stored;
     // The part's own question is answered right under it: its options, or a text box for an open question.
     const ask: Check | null = p.options?.length ? { kind: 'choice', options: p.options.map((o) => o.text) } : p.question ? { kind: 'text', options: [] } : null;
-    await addMessage(s, { role: 'tutor', text: partMessage(p), highlights: focusOf(p), check: ask });
+    await addMessage(s, { role: 'tutor', text: partMessage(p), highlights: focusOf(p), check: ask, variant });
     if (!p.question) await addMessage(s, { role: 'tutor', text: CHECK[ctx.course.language], check: { kind: 'clear', options: [] } });
   }
 
   async function view(owner: Owner, s: Session, ctx?: Context): Promise<SessionView> {
     const c = ctx ?? (await courses.learningContext(owner, s.lessonId, s.source as 'draft' | 'saved'));
     const msgs = await db.select().from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(VIEW_MESSAGES);
-    const p = s.status === 'active' ? c.parts[s.partIndex] : undefined;
+    const p = s.status === 'active' ? await livePart(s, c) : undefined;
     const video = p ? await currentVideo(s, c) : null;
     return {
       id: s.id,
@@ -224,7 +291,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     if (s.partIndex + 1 < ctx.parts.length) {
       const [next] = await db.update(learningSessions).set({ partIndex: s.partIndex + 1, attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
       await evaluate(must(next), ctx, {}); // the passed part counts so far
-      await present(must(next), ctx);
+      await present(owner, must(next), ctx);
       return { s: must(next), ctx };
     }
     await closeLesson(s, ctx);
@@ -237,7 +304,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .set({ lessonId: following.id, source: 'saved', partIndex: 0, attempts: 0, videoStage: false, asks: 0, askLimit: nextCtx.lesson.askLimit, updatedAt: new Date() })
         .where(eq(learningSessions.id, s.id))
         .returning();
-      await present(must(next), nextCtx);
+      await present(owner, must(next), nextCtx);
       return { s: must(next), ctx: nextCtx };
     }
     const [done] = await db.update(learningSessions).set({ status: 'finished', attempts: 0, videoStage: false, updatedAt: new Date() }).where(eq(learningSessions.id, s.id)).returning();
@@ -246,7 +313,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   }
 
   async function prompt(owner: Owner, s: Session, ctx: Context, memory: LearnerMemory, action: 'message' | 'again', text: string) {
-    const p = must(ctx.parts[s.partIndex]);
+    const p = must(await livePart(s, ctx));
     const recent = await db.select().from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(RECENT_MESSAGES);
     const excerpts = await courses.retrieveForCourse(owner, ctx.course.id, `${p.title}\n${text}`.slice(0, 2000));
     const prev = ctx.parts[s.partIndex - 1];
@@ -332,7 +399,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
           .insert(learningSessions)
           .values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, lessonId: ctx.lesson.id, partIndex: input.part, onlyPart: input.part, askLimit: ctx.lesson.askLimit, asks: 0 })
           .returning();
-        await present(must(s), ctx);
+        await present(owner, must(s), ctx);
         return view(owner, must(s), ctx);
       }
       if (input.restart) {
@@ -347,7 +414,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         if (existing) return view(owner, existing, ctx);
       }
       const [s] = await db.insert(learningSessions).values({ userId: owner.id, courseId: ctx.course.id, kind: 'preview', source: input.source, lessonId: ctx.lesson.id, askLimit: ctx.lesson.askLimit, asks: 0 }).returning();
-      await present(must(s), ctx);
+      await present(owner, must(s), ctx);
       return view(owner, must(s), ctx);
     },
 
@@ -368,7 +435,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         .onConflictDoNothing({ target: [learningSessions.userId, learningSessions.courseId], where: sql`${learningSessions.kind} = 'student'` })
         .returning();
       if (!s) return view(user, must((await db.select().from(learningSessions).where(scope).limit(1))[0]));
-      await present(s, ctx);
+      await present(user, s, ctx);
       return view(user, s, ctx);
     },
 
@@ -448,7 +515,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       const label = input.text ?? input.action;
       // Answering the question the tutor just asked (inline controls or typed) is part of the lesson, not an extra ask.
       const [last] = await db.select({ role: learningMessages.role, highlights: learningMessages.highlights }).from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(1);
-      const isAsk = !(last?.role === 'tutor' && answersCheck(checkOf(last.highlights), input.text)) && countsAsAsk(input.action, input.text, ctx.parts[s.partIndex]);
+      const isAsk = !(last?.role === 'tutor' && answersCheck(checkOf(last.highlights), input.text)) && countsAsAsk(input.action, input.text, await livePart(s, ctx));
       if (isAsk && s.asks >= s.askLimit) {
         await addMessage(s, { role: 'learner', text: label, clientTurnId: input.turnId });
         await addMessage(s, { role: 'tutor', text: ASK_CAP[ctx.course.language] });
@@ -481,7 +548,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         { system: TUTOR_CHAT_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.5, maxOutputTokens: ctx.course.language === 'ar' ? 3000 : 1500 },
         tutorTurnOutput,
       );
-      const part = must(ctx.parts[s.partIndex]);
+      const part = must(await livePart(s, ctx));
       const reply = tutorReply(out, ctx.diagrams, part.diagramFocus?.diagramId ?? null);
       if (!reply.text) throw new AppError(502, 'AI_INVALID_OUTPUT', 'The tutor reply was empty');
       // The picture description rides along with the message (never shown); the client asks for the image itself.
@@ -514,6 +581,13 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
 export type TutoringService = ReturnType<typeof createTutoringService>;
 
 type Check = { kind: 'choice' | 'yes_no' | 'text' | 'clear'; options: string[] };
+const storedVariant = z.object({
+  question: z.string(),
+  options: z.array(z.object({ id: z.string(), text: z.string() })).nullable(),
+  correctOptionId: z.string().nullable(),
+  expectedAnswer: z.string().nullable(),
+});
+type Variant = z.output<typeof storedVariant>;
 
 /** The model's answer controls, made safe to show: choices need 2–5 options, other kinds carry none. */
 export function normalizeCheck(c: z.output<typeof tutorTurnOutput>['check']): Check | null {

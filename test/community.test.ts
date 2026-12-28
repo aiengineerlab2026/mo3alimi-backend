@@ -331,9 +331,33 @@ describe('completion certificate', () => {
     const ok = await cert(h.s1);
     expect(ok.statusCode).toBe(200);
     expect(ok.json()).toMatchObject({ learner: 'Lina Haddad', course: 'Physics basics', lessons: 1, number: got(s).id.slice(0, 8).toUpperCase() });
+    expect(ok.json()).toMatchObject({ template: 'classic' });
+    // The teacher picks a design, or turns the certificate off (then nobody gets one).
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/courses/${c.id}`, headers: h.t1, payload: { certificate: 'playful' } })).json()).toMatchObject({ certificate: 'playful' });
+    expect((await cert(h.s1)).json()).toMatchObject({ template: 'playful' });
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/courses/${c.id}`, headers: h.t1, payload: { certificate: 'gold' } })).statusCode).toBe(400);
+    await app.inject({ method: 'PATCH', url: `/api/v1/courses/${c.id}`, headers: h.t1, payload: { certificate: 'none' } });
+    expect((await cert(h.s1)).statusCode).toBe(404);
+    await app.inject({ method: 'PATCH', url: `/api/v1/courses/${c.id}`, headers: h.t1, payload: { certificate: 'classic' } });
     expect((await cert(h.s2)).statusCode).toBe(404); // a classmate who did not finish
     expect((await cert(h.t1)).statusCode).toBe(404); // not a learner of it
     await db.delete(courseMembers).where(eq(courseMembers.userId, s1));
     expect((await cert(h.s1)).statusCode).toBe(404); // left the course
+  });
+
+  it('shows certificate numbers to the course teacher only', async () => {
+    const { app, h, course } = await setup();
+    const c = await course(h.t1, 'Physics basics');
+    const idOf = async (u: string) => got((await db.select({ id: users.id }).from(users).where(eq(users.username, u)))[0]).id;
+    const [s1, s2] = [await idOf('student1'), await idOf('student2')];
+    await db.insert(courseMembers).values([{ courseId: c.id, userId: s1 }, { courseId: c.id, userId: s2 }]);
+    await db.insert(learningSessions).values({ userId: s1, courseId: c.id, kind: 'student', lessonId: c.lessonId, status: 'finished' });
+    const stats = (who?: Record<string, string>) => app.inject({ url: `/api/v1/courses/${c.id}/certificate-stats`, headers: who });
+    const ok = await stats(h.t1);
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ issued: 1, learning: 1 });
+    expect((await stats()).statusCode).toBe(401);
+    expect((await stats(h.s1)).statusCode).toBe(403);
+    expect((await stats(h.t2)).statusCode).toBe(404); // another teacher's course
   });
 });

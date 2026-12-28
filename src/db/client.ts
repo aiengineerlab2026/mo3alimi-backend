@@ -17,9 +17,11 @@ function sslOptions(cfg: DbConfig): pg.PoolConfig['ssl'] {
 
 export function createDb(cfg: DbConfig | string) {
   const c = typeof cfg === 'string' ? { url: cfg } : cfg;
+  // statement_timeout is a startup parameter the transaction pooler (6543) ignores; query_timeout is enforced by the
+  // client, so the 15 s cap holds in either pooler mode.
   // ponytail: 6 + pg-boss's 3 stays under Supabase's session-pooler cap (15 clients) with room for a restart;
   // raise both with the pooler's pool_size, or move this pool to the transaction pooler (6543) when scaling.
-  const pool = new pg.Pool({ connectionString: c.url, ssl: sslOptions(c), max: 6, idleTimeoutMillis: 10_000, statement_timeout: 15_000 });
+  const pool = new pg.Pool({ connectionString: c.url, ssl: sslOptions(c), max: 6, idleTimeoutMillis: 10_000, statement_timeout: 15_000, query_timeout: 15_000 });
   return { db: drizzle(pool, { schema }), pool };
 }
 

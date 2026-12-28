@@ -147,3 +147,13 @@ export const sessionView = z.object({
   ),
 });
 export type SessionView = z.output<typeof sessionView>;
+
+/** A fresh question for a question part, written at play time from the teacher's description. The answer key stays server-side. */
+export const questionVariantOutput = z
+  .object({
+    question: z.string().trim().min(1).max(1000),
+    options: z.array(z.string().trim().min(1).max(200)).min(2).max(5).nullable().default(null).describe('Answer options without letters, only for multiple_choice; otherwise null.'),
+    correctOption: z.number().int().min(0).max(4).nullable().default(null).describe('Index into options of the one right answer; null without options.'),
+    expectedAnswer: z.string().trim().max(1000).nullable().default(null).describe('A model answer the tutor judges against; null for interactive_question.'),
+  })
+  .refine((v) => (v.options ? v.correctOption !== null && v.correctOption < v.options.length : v.correctOption === null), { error: 'correctOption must point into options' });

@@ -1,0 +1,1 @@
+ALTER TABLE "app"."courses" ADD COLUMN "certificate" text DEFAULT 'classic' NOT NULL;
