@@ -130,6 +130,43 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
   }
 
   /** `manage` (default): owner or editor; `teach`: also assigned teachers; `owner`: the creator only. Others: 404. */
+  /**
+   * Card numbers for courses the caller already may see (ids from their scoped list): saved parts, members, and members'
+   * average progress (finished = 100; otherwise lessons done plus the share of the current lesson's parts). Three queries per page.
+   */
+  async function cardStats(ids: string[]) {
+    const out = new Map<string, { partCount: number; learnerCount: number; avgProgress: number | null }>();
+    if (!ids.length) return out;
+    const lessons = await db
+      .select({ id: courseLessons.id, courseId: courseLessons.courseId, parts: count(teachingParts.id) })
+      .from(courseLessons)
+      .leftJoin(teachingParts, eq(teachingParts.lessonId, courseLessons.id))
+      .where(inArray(courseLessons.courseId, ids))
+      .groupBy(courseLessons.id)
+      .orderBy(asc(courseLessons.position));
+    const members = await db
+      .select({ courseId: courseMembers.courseId, status: learningSessions.status, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex })
+      .from(courseMembers)
+      .leftJoin(learningSessions, and(eq(learningSessions.courseId, courseMembers.courseId), eq(learningSessions.userId, courseMembers.userId), eq(learningSessions.kind, 'student')))
+      .where(inArray(courseMembers.courseId, ids));
+    for (const id of ids) {
+      const learnable = lessons.filter((l) => l.courseId === id && l.parts > 0);
+      const mine = members.filter((m) => m.courseId === id);
+      const percent = (m: (typeof mine)[number]) => {
+        if (m.status === 'finished') return 100;
+        if (!m.status) return 0;
+        const at = Math.max(0, learnable.findIndex((l) => l.id === m.lessonId));
+        return ((at + Math.min(1, (m.partIndex ?? 0) / (learnable[at]?.parts || 1))) / Math.max(1, learnable.length)) * 100;
+      };
+      out.set(id, {
+        partCount: lessons.filter((l) => l.courseId === id).reduce((n, l) => n + l.parts, 0),
+        learnerCount: mine.length,
+        avgProgress: mine.length ? Math.round(mine.reduce((n, m) => n + percent(m), 0) / mine.length) : null,
+      });
+    }
+    return out;
+  }
+
   async function ownCourse(owner: Owner, courseId: string, level: Level = 'manage') {
     const [c] = await db.select().from(courses).where(and(eq(courses.id, courseId), scope(owner, level))).limit(1);
     if (!c) throw notFound();
@@ -575,8 +612,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .limit(limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
+      const stats = await cardStats(page.map((r) => r.c.id));
       return {
-        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null })),
+        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null, ...(stats.get(r.c.id) ?? { partCount: 0, learnerCount: 0, avgProgress: null }) })),
         nextCursor: rows.length > limit && last ? Buffer.from(`${last.c.createdAt.toISOString()}|${last.c.id}`).toString('base64url') : null,
       };
     },

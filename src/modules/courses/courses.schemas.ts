@@ -302,6 +302,9 @@ export const jobView = z.object({
   updatedAt: z.date(),
 });
 
+/** The course list's numbers per card: saved parts, learners (members) and their average progress (null without learners). */
+export const courseCardStats = z.object({ partCount: z.number().int(), learnerCount: z.number().int(), avgProgress: z.number().int().min(0).max(100).nullable() });
+
 /** Teacher-facing document metadata; extracted text and raw bytes are never returned. */
 export const documentView = z.object({
   id: z.uuid(),

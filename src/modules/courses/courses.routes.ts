@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { requireUser } from '../../shared/http/access.js';
 import {
   courseImageView,
+  courseCardStats,
   courseView,
   createCourseBody,
   recommendAudienceBody,
@@ -69,7 +70,7 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
       schema: {
         tags,
         querystring: z.object({ limit: z.coerce.number().int().min(1).max(50).default(20), cursor: z.string().max(200).optional() }),
-        response: { 200: z.object({ items: z.array(courseView), nextCursor: z.string().nullable() }) },
+        response: { 200: z.object({ items: z.array(courseView.extend(courseCardStats.shape)), nextCursor: z.string().nullable() }) },
       },
     },
     (req) => courses.listCourses(requireUser(req), req.query.limit, req.query.cursor),

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { auditLogs, courseMembers, examQuestions, exams, learningResults, learningSessions, llmSettings, users } from '../src/db/schema.js';
+import { auditLogs, courseMembers, examQuestions, exams, learningResults, learningSessions, llmSettings, teachingParts, users } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from '../src/modules/tutoring/tutoring.prompts.js';
 import { tagReader, toTags } from '../src/modules/chat/student-records.js';
@@ -343,6 +343,19 @@ describe('completion certificate', () => {
     expect((await cert(h.t1)).statusCode).toBe(404); // not a learner of it
     await db.delete(courseMembers).where(eq(courseMembers.userId, s1));
     expect((await cert(h.s1)).statusCode).toBe(404); // left the course
+  });
+
+  it('lists each course with its parts, learners and their average progress', async () => {
+    const { app, h, course } = await setup();
+    const c = await course(h.t1, 'Physics basics');
+    const idOf = async (u: string) => got((await db.select({ id: users.id }).from(users).where(eq(users.username, u)))[0]).id;
+    const [s1, s2] = [await idOf('student1'), await idOf('student2')];
+    await db.insert(teachingParts).values([0, 1].map((position) => ({ lessonId: c.lessonId, position, type: 'concept', title: `P${position}` })));
+    await db.insert(courseMembers).values([{ courseId: c.id, userId: s1 }, { courseId: c.id, userId: s2 }]);
+    await db.insert(learningSessions).values({ userId: s1, courseId: c.id, kind: 'student', lessonId: c.lessonId, status: 'finished' });
+    const list = (await app.inject({ url: '/api/v1/courses?limit=50', headers: h.t1 })).json<{ items: { id: string }[] }>();
+    // The helper's 3 parts plus these 2; one learner finished, one has not started: 50%.
+    expect(list.items.find((x) => x.id === c.id)).toMatchObject({ partCount: 5, learnerCount: 2, avgProgress: 50 });
   });
 
   it('shows certificate numbers to the course teacher only', async () => {
