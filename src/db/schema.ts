@@ -207,7 +207,7 @@ export const courses = app
       status: text('status').notNull().default('draft'), // draft | published
       // public: listed in Explore and anyone signed in may join; private: invited users only. Admin public courses
       // are also templates teachers may duplicate.
-      visibility: text('visibility').$type<'private' | 'public'>().notNull().default('private'), // private | public
+      visibility: text('visibility').$type<'private' | 'public'>().notNull().default('public'), // private | public; new courses are public
       // Listed on the owner's profile page.
       profileVisible: boolean('profile_visible').notNull().default(false),
       // Completion certificate design (CERTIFICATE_TEMPLATES), or 'none' when the course gives no certificate.
@@ -398,6 +398,8 @@ export const courseDocuments = app
       unitLabels: jsonb('unit_labels').$type<string[] | null>(),
       units: jsonb('units').$type<string[]>(),
       flagged: boolean('flagged').notNull().default(false), // possible prompt-injection text found
+      // An illustration AI drew for a lesson part, not a teacher's reference upload.
+      aiGenerated: boolean('ai_generated').notNull().default(false),
       content: bytea('content'),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

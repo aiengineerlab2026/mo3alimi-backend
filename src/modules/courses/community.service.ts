@@ -409,7 +409,7 @@ export function createCommunityService(db: Db) {
       return db.transaction(async (tx) => {
         const [copy] = await tx
           .insert(courses)
-          .values({ ownerId: user.id, title: c.title, language: c.language, description: c.description, grade: c.grade, narrationVoice: c.narrationVoice, narrationAccent: c.narrationAccent, audience: c.audience, sourceCourseId: c.id })
+          .values({ ownerId: user.id, title: c.title, language: c.language, description: c.description, grade: c.grade, narrationVoice: c.narrationVoice, narrationAccent: c.narrationAccent, audience: c.audience, sourceCourseId: c.id, visibility: 'private' })
           .returning({ id: courses.id });
         const id = must(copy).id;
         await tx.execute(sql`insert into ${courseImages} (course_id, slot, kind, source, content) select ${id}, slot, kind, source, content from ${courseImages} where course_id = ${c.id}`);

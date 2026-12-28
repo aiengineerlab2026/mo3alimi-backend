@@ -854,7 +854,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       const visual = await db.transaction(async (tx) => {
         const [doc] = await tx
           .insert(courseDocuments)
-          .values({ courseId: course.id, uploadedBy: owner.id, fileName: `AI – ${caption.slice(0, 80) || 'image'}.${kind === 'jpeg' ? 'jpg' : kind}`, kind, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), status: 'ready', unitCount: 1, units: [caption], content: bytes })
+          .values({ courseId: course.id, uploadedBy: owner.id, fileName: `AI – ${caption.slice(0, 80) || 'image'}.${kind === 'jpeg' ? 'jpg' : kind}`, kind, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), status: 'ready', aiGenerated: true, unitCount: 1, units: [caption], content: bytes })
           .returning({ id: courseDocuments.id, fileName: courseDocuments.fileName });
         const d = must(doc);
         await tx.insert(lessonReferences).values({ lessonId: lesson.id, documentId: d.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true });
@@ -1969,6 +1969,7 @@ const docColumns = {
   kind: courseDocuments.kind,
   sizeBytes: courseDocuments.sizeBytes,
   status: courseDocuments.status,
+  aiGenerated: courseDocuments.aiGenerated,
   errorCode: courseDocuments.errorCode,
   unitCount: courseDocuments.unitCount,
   unitLabels: courseDocuments.unitLabels,

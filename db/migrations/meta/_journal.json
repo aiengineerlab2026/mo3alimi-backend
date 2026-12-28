@@ -323,6 +323,20 @@
       "when": 1798488926142,
       "tag": "0045_course_certificate",
       "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1798494984339,
+      "tag": "0046_ai_generated_documents",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1798495082076,
+      "tag": "0047_courses_public_by_default",
+      "breakpoints": true
     }
   ]
 }

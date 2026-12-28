@@ -314,6 +314,8 @@ export const documentView = z.object({
   unitCount: z.number().int(),
   unitLabels: z.array(z.string()).nullable(),
   flagged: z.boolean(),
+  /** Drawn by AI for a lesson part (listed apart from the teacher's references). */
+  aiGenerated: z.boolean(),
   createdAt: z.date(),
 });
 
