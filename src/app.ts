@@ -39,7 +39,8 @@ import { localStore, supabaseStore, type ObjectStore } from './shared/storage.js
 import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
 import { createTutoringService } from './modules/tutoring/tutoring.service.js';
 import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, LOGO_JOB, REVOICE_JOB, SPEECH_JOB } from './modules/courses/courses.service.js';
-import type { BlobStore } from './shared/r2.js';
+import { r2Store, type BlobStore } from './shared/r2.js';
+import { COURSE_IMAGE_KEY, courseImageFiles } from './modules/courses/course-images.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
 import { healthRoutes } from './modules/health/health.routes.js';
 import { promptsRoutes } from './modules/prompts/prompts.routes.js';
@@ -56,6 +57,8 @@ export interface AppDeps {
   speech?: SpeechSynth;
   /** Narration clip storage (tests use memoryStore()). */
   blobs?: BlobStore;
+  /** Course image storage (tests use memoryBlobs(COURSE_IMAGE_KEY)). */
+  courseBlobs?: BlobStore;
   image?: ImageGen; // tests inject a fake image model
   jobs?: JobQueue; // tests inject an inline runner
   store?: ObjectStore; // tests inject memoryStore()
@@ -114,7 +117,9 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     ((env.MEDIA_STORAGE ?? (env.NODE_ENV === 'production' ? 'supabase' : 'local')) === 'supabase' ? supabaseStore(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, env.MEDIA_BUCKET) : localStore(env.MEDIA_LOCAL_DIR));
   const videos = createVideosService(db, store, env.MEDIA_MAX_VIDEO_MB * 1024 * 1024);
   const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
-  const courses = createCoursesService(db, ai, queue, async (owner, lessonId) => {
+  // Course logos and banners in the R2 `courses` bucket (database when R2 is not configured).
+  const courseImages = courseImageFiles(db, deps.courseBlobs ?? r2Store(env.R2_ENDPOINT, env.R2_COURSES_BUCKET, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY, 30_000, COURSE_IMAGE_KEY));
+  const courses = createCoursesService(db, ai, queue, courseImages, async (owner, lessonId) => {
     if (!late.assessments) throw new Error('assessments service not ready');
     return late.assessments.requestGeneration(owner, lessonId, generateAssessmentBody.parse({}), `lesson-assessment-${lessonId}`);
   }, videos);
@@ -168,7 +173,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });
   await app.register(videosRoutes, { prefix: '/api/v1', videos, courses });
-  await app.register(communityRoutes, { prefix: '/api/v1', community: createCommunityService(db) });
+  await app.register(communityRoutes, { prefix: '/api/v1', community: createCommunityService(db, courseImages) });
   await app.register(exercisesRoutes, { prefix: '/api/v1', exercises });
   await app.register(examsRoutes, { prefix: '/api/v1', exams });
   await app.register(messagesRoutes, { prefix: '/api/v1', messages: createMessagesService(db) });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { auditLogs, courseMembers, examQuestions, exams, learningResults, learningSessions, llmSettings, teachingParts, users } from '../src/db/schema.js';
+import { auditLogs, courseImages, courseMembers, examQuestions, exams, learningResults, learningSessions, llmSettings, teachingParts, users } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from '../src/modules/tutoring/tutoring.prompts.js';
 import { tagReader, toTags } from '../src/modules/chat/student-records.js';
@@ -122,6 +122,41 @@ describe('admin library and duplication', () => {
     expect((await patch(h.sc, id, { narrationVoice: 'Kore' })).json<{ narrationVoice: string }>().narrationVoice).toBe('Kore');
     expect((await app.inject({ url: `/api/v1/courses/${src.id}`, headers: h.admin })).json<{ course: { narrationVoice: string } }>().course.narrationVoice).not.toBe('Kore');
     expect((await app.inject({ url: `/api/v1/courses/${id}`, headers: h.t2 })).statusCode).toBe(404);
+  });
+
+  it('lists published public courses to signed-out visitors, without owner ids or library courses', async () => {
+    const { app, h, course, publish } = await setup();
+    const shown = await course(h.t1, 'Shown');
+    await publish(h.t1, shown.id);
+    await course(h.t2, 'Unpublished');
+    const priv = await course(h.t2, 'Private');
+    await app.inject({ method: 'PATCH', url: `/api/v1/courses/${priv.id}`, headers: h.t2, payload: { visibility: 'private' } });
+    await publish(h.t2, priv.id);
+    const lib = await course(h.admin, 'Library');
+    await publish(h.admin, lib.id);
+    const res = await app.inject({ url: '/api/v1/public/catalog' });
+    expect(res.statusCode).toBe(200);
+    const items = res.json<{ items: Record<string, unknown>[] }>().items;
+    expect(items.map((c) => c.title)).toEqual(['Shown']);
+    expect(Object.keys(items[0] ?? {}).sort()).toEqual(['bannerAt', 'description', 'grade', 'id', 'language', 'lessonCount', 'logoAt', 'teacher', 'title']);
+    // Signed in, the cards also list lesson titles: the catalog and the teacher's own course list.
+    const signedIn = (await app.inject({ url: '/api/v1/catalog', headers: h.t2 })).json<{ items: { id: string; lessons: string[] }[] }>().items;
+    expect(signedIn.find((c) => c.id === shown.id)?.lessons).toEqual(['Inertia lesson']);
+    const own = (await app.inject({ url: '/api/v1/courses', headers: h.t1 })).json<{ items: { id: string; lessons: string[] }[] }>().items;
+    expect(own.find((c) => c.id === shown.id)?.lessons).toEqual(['Inertia lesson']);
+    // Images: a listed course's only (none uploaded here: 404), and never an unlisted one's.
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4c40000000049454e44ae426082', 'hex');
+    for (const c of [shown, priv]) await app.inject({ method: 'PUT', url: `/api/v1/courses/${c.id}/images/logo`, headers: { ...(c === shown ? h.t1 : h.t2), 'content-type': 'application/octet-stream' }, payload: png });
+    const img = await app.inject({ url: `/api/v1/public/courses/${shown.id}/images/logo` });
+    expect(img.statusCode).toBe(200);
+    expect(img.headers['content-type']).toBe('image/png');
+    expect(img.rawPayload.equals(png)).toBe(true);
+    // Stored in the bucket: the row keeps only the object key.
+    const [row] = await db.select().from(courseImages).where(eq(courseImages.courseId, shown.id));
+    expect(row?.content).toBeNull();
+    expect(row?.storageKey).toMatch(new RegExp(`^${shown.id}/logo/[0-9a-f]{64}\\.png$`));
+    expect((await app.inject({ url: `/api/v1/public/courses/${priv.id}/images/logo` })).statusCode).toBe(404);
+    expect((await app.inject({ url: `/api/v1/public/courses/${lib.id}/images/banner` })).statusCode).toBe(404);
   });
 
   it("does not offer a teacher's public course as a template", async () => {

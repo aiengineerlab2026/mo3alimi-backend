@@ -9,6 +9,7 @@ import { audit } from '../../shared/audit.js';
 import { notify } from '../../shared/notify.js';
 import { AppError, must } from '../../shared/http/errors.js';
 import { withoutIdentity } from './courses.service.js';
+import type { CourseImageFiles } from './course-images.js';
 import { readAudience } from './audience.js';
 
 /** Increasing timestamps for rows inserted together (Date.now() never goes back, +i keeps them apart). */
@@ -24,7 +25,7 @@ const MEMBERS_MAX = 500;
  * Who can see and learn a course: public catalog, joining, invitations, members and their progress, profiles, and
  * duplicating admin courses. Every query is scoped to the caller in SQL; what they can't see is a 404.
  */
-export function createCommunityService(db: Db) {
+export function createCommunityService(db: Db, images: CourseImageFiles) {
   /** Owner name and image times for course cards. */
   async function cards(rows: Course[]) {
     if (!rows.length) return [];
@@ -32,7 +33,7 @@ export function createCommunityService(db: Db) {
     const [owners, imgs, counts] = await Promise.all([
       db.select({ id: users.id, displayName: users.displayName, role: users.role }).from(users).where(inArray(users.id, [...new Set(rows.map((c) => c.ownerId))])),
       db.select({ courseId: courseImages.courseId, slot: courseImages.slot, at: courseImages.updatedAt }).from(courseImages).where(inArray(courseImages.courseId, ids)),
-      db.select({ courseId: courseLessons.courseId, n: count() }).from(courseLessons).where(inArray(courseLessons.courseId, ids)).groupBy(courseLessons.courseId),
+      db.select({ courseId: courseLessons.courseId, title: courseLessons.title }).from(courseLessons).where(inArray(courseLessons.courseId, ids)).orderBy(asc(courseLessons.position)),
     ]);
     return rows.map((c) => {
       const o = owners.find((x) => x.id === c.ownerId);
@@ -46,7 +47,8 @@ export function createCommunityService(db: Db) {
         visibility: c.visibility,
         logoAt: at('logo'),
         bannerAt: at('banner'),
-        lessonCount: counts.find((x) => x.courseId === c.id)?.n ?? 0,
+        lessons: counts.filter((x) => x.courseId === c.id).map((x) => x.title),
+        lessonCount: counts.filter((x) => x.courseId === c.id).length,
         owner: { id: c.ownerId, displayName: o?.displayName ?? '', role: o?.role ?? 'teacher' },
       };
     });
@@ -115,7 +117,26 @@ export function createCommunityService(db: Db) {
 
   return {
     /** Discoverable courses, newest first. `templates`: only published admin courses (the library organizations clone from; others never see admin courses). */
-    async catalog(user: User, opts: { cursor?: string; templates?: boolean }) {
+    /** Explore for visitors: what a student would see listed (public, published, not library courses). */
+    async publicCatalog(cursor?: string) {
+      const r = await this.catalog(null, { cursor });
+      return { items: r.items.map(({ id, title, description, language, grade, lessonCount, owner, logoAt, bannerAt }) => ({ id, title, description, language, grade, lessonCount, logoAt, bannerAt, teacher: owner.displayName })), nextCursor: r.nextCursor };
+    },
+
+    /** A listed course's logo or banner for visitors: only courses the public catalog shows (404 otherwise). */
+    async publicImage(courseId: string, slot: 'logo' | 'banner') {
+      const [img] = await db
+        .select({ kind: courseImages.kind, content: courseImages.content, storageKey: courseImages.storageKey })
+        .from(courseImages)
+        .innerJoin(courses, eq(courses.id, courseImages.courseId))
+        .where(and(eq(courseImages.courseId, courseId), eq(courseImages.slot, slot), discoverable('student')))
+        .limit(1);
+      const bytes = img ? await images.read(img) : null;
+      if (!img || !bytes) throw notFound();
+      return { kind: img.kind, content: bytes };
+    },
+
+    async catalog(user: User | null, opts: { cursor?: string; templates?: boolean }) {
       let after: { at: Date; id: string } | null = null;
       if (opts.cursor) {
         const [at, id] = Buffer.from(opts.cursor, 'base64url').toString().split('|');
@@ -128,7 +149,7 @@ export function createCommunityService(db: Db) {
         .innerJoin(users, eq(users.id, courses.ownerId))
         .where(
           and(
-            discoverable(user.role),
+            discoverable(user?.role ?? 'student'),
             opts.templates ? eq(users.role, 'admin') : undefined,
             after ? or(lt(courses.createdAt, after.at), and(eq(courses.createdAt, after.at), lt(courses.id, after.id))) : undefined,
           ),
@@ -136,12 +157,13 @@ export function createCommunityService(db: Db) {
         .orderBy(desc(courses.createdAt), desc(courses.id))
         .limit(PAGE + 1);
       const page = rows.slice(0, PAGE).map((r) => r.c);
-      const joined = page.length
-        ? new Set((await db.select({ id: courseMembers.courseId }).from(courseMembers).where(and(eq(courseMembers.userId, user.id), inArray(courseMembers.courseId, page.map((c) => c.id))))).map((r) => r.id))
-        : new Set<string>();
+      const joined =
+        user && page.length
+          ? new Set((await db.select({ id: courseMembers.courseId }).from(courseMembers).where(and(eq(courseMembers.userId, user.id), inArray(courseMembers.courseId, page.map((c) => c.id))))).map((r) => r.id))
+          : new Set<string>();
       const last = page.at(-1);
       return {
-        items: (await cards(page)).map((c) => ({ ...c, joined: joined.has(c.id), isOwner: c.owner.id === user.id })),
+        items: (await cards(page)).map((c) => ({ ...c, joined: joined.has(c.id), isOwner: c.owner.id === user?.id })),
         nextCursor: rows.length > PAGE && last ? Buffer.from(`${last.createdAt.toISOString()}|${last.id}`).toString('base64url') : null,
       };
     },
@@ -406,13 +428,12 @@ export function createCommunityService(db: Db) {
         .limit(1);
       if (!src) throw notFound();
       const c = src.c;
-      return db.transaction(async (tx) => {
+      const made = await db.transaction(async (tx) => {
         const [copy] = await tx
           .insert(courses)
           .values({ ownerId: user.id, title: c.title, language: c.language, description: c.description, grade: c.grade, narrationVoice: c.narrationVoice, narrationAccent: c.narrationAccent, audience: c.audience, sourceCourseId: c.id, visibility: 'private' })
           .returning({ id: courses.id });
         const id = must(copy).id;
-        await tx.execute(sql`insert into ${courseImages} (course_id, slot, kind, source, content) select ${id}, slot, kind, source, content from ${courseImages} where course_id = ${c.id}`);
         const docs = await tx.select({ id: courseDocuments.id }).from(courseDocuments).where(eq(courseDocuments.courseId, c.id));
         const docMap = new Map(docs.map((d) => [d.id, randomUUID()]));
         for (const [from, to] of docMap) {
@@ -456,6 +477,8 @@ export function createCommunityService(db: Db) {
         }
         return { id };
       });
+      await images.copy(c.id, made.id); // after commit: object storage can't join the transaction
+      return made;
     },
   };
 }

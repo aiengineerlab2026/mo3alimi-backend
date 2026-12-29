@@ -59,6 +59,7 @@ import { plainMath } from './plain-math.js';
 import { partClips } from './speech-script.js';
 import { anchorCues, bindCues, bindDiagrams, bindFocus, pruneUnmapped, unmappedNodes, diagramFocusSchema, putDiagramBody, readDiagrams, lessonDiagramSchema, type DiagramFocus, type LessonDiagram } from './diagrams.js';
 import { checkLessonAgainstPlan } from './lesson-plan-check.js';
+import type { CourseImageFiles } from './course-images.js';
 import { assistantPrompt, LESSON_ASSISTANT_SYSTEM_PROMPT, lessonAssistantOutput, resolveAssistant, type AssistantContext, type lessonAssistantBody } from './lesson-assistant.js';
 import { missingFlowDescriptions, parseFlowText } from './flow-text.js';
 
@@ -92,7 +93,7 @@ const scope = (owner: Owner, level: Level) =>
 /** Called after a draft is saved for a lesson whose teacher asked for an AI assessment (wired to the assessments module). */
 export type DraftAcceptedHook = (owner: Owner, lessonId: string) => Promise<unknown>;
 
-export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onAutoAssessment?: DraftAcceptedHook, videos?: VideosService) {
+export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, images: CourseImageFiles, onAutoAssessment?: DraftAcceptedHook, videos?: VideosService) {
   /* ───── scoped loaders: everything is filtered by owner in SQL; not owned ⇒ 404 ───── */
 
   /** When each course image last changed (cache keys), or null when it has none. */
@@ -121,12 +122,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
   }
 
   async function saveImage(courseId: string, slot: CourseImageSlot, img: { kind: string; bytes: Buffer }, source: 'upload' | 'ai') {
-    const now = new Date();
-    await db
-      .insert(courseImages)
-      .values({ courseId, slot, kind: img.kind, source, content: img.bytes, updatedAt: now })
-      .onConflictDoUpdate({ target: [courseImages.courseId, courseImages.slot], set: { kind: img.kind, source, content: img.bytes, updatedAt: now } });
-    return { at: now.toISOString() };
+    const now = await images.save(courseId, slot, img, source);
+    return { at: (now ?? new Date()).toISOString() };
   }
 
   /** `manage` (default): owner or editor; `teach`: also assigned teachers; `owner`: the creator only. Others: 404. */
@@ -135,10 +132,10 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
    * average progress (finished = 100; otherwise lessons done plus the share of the current lesson's parts). Three queries per page.
    */
   async function cardStats(ids: string[]) {
-    const out = new Map<string, { partCount: number; learnerCount: number; avgProgress: number | null }>();
+    const out = new Map<string, { partCount: number; learnerCount: number; avgProgress: number | null; lessons: string[] }>();
     if (!ids.length) return out;
     const lessons = await db
-      .select({ id: courseLessons.id, courseId: courseLessons.courseId, parts: count(teachingParts.id) })
+      .select({ id: courseLessons.id, courseId: courseLessons.courseId, title: courseLessons.title, parts: count(teachingParts.id) })
       .from(courseLessons)
       .leftJoin(teachingParts, eq(teachingParts.lessonId, courseLessons.id))
       .where(inArray(courseLessons.courseId, ids))
@@ -161,6 +158,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       out.set(id, {
         partCount: lessons.filter((l) => l.courseId === id).reduce((n, l) => n + l.parts, 0),
         learnerCount: mine.length,
+        lessons: lessons.filter((l) => l.courseId === id).map((l) => l.title),
         avgProgress: mine.length ? Math.round(mine.reduce((n, m) => n + percent(m), 0) / mine.length) : null,
       });
     }
@@ -409,20 +407,31 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
         .where(inArray(teachingParts.lessonId, lessons.map((l) => l.id)))
         .orderBy(asc(teachingParts.position));
       const exams = ((await hooks.examsOfLesson?.(owner, lesson.id)) ?? []).slice(0, 20);
+      // The editor shows (and edits) the draft while one is under review: the assistant reads the same parts.
+      const draft = lesson.status === 'review' ? readDraft(lesson.draftPlan) : null;
+      const own = draft ? draft.parts : (await listParts(lesson.id)).map(asPart);
+      const diagrams = draft ? draft.diagrams : readDiagrams(lesson.diagrams);
       const ctx: AssistantContext = {
         course: { title: course.title, language: course.language },
-        lessons: lessons.map((l) => ({ id: l.id, title: l.title, current: l.id === lesson.id, parts: parts.filter((p) => p.lessonId === l.id).slice(0, 60) })),
+        lesson: { title: lesson.title, description: lesson.description, selected: input.selectedPart ?? null },
+        diagrams: diagrams.slice(0, 12).map((g) => ({ id: g.id, title: g.title, nodes: g.nodes.slice(0, 16).map((n) => ({ id: n.id, label: n.label })), edges: g.edges.map((e) => ({ id: e.id, from: e.from, to: e.to })) })),
+        lessons: lessons.map((l) => ({
+          id: l.id,
+          title: l.title,
+          current: l.id === lesson.id,
+          parts: (l.id === lesson.id ? own.map((p) => ({ type: p.type, title: p.title, content: p.content, question: p.question, attachmentRequired: p.attachmentRequired, material: p.material, diagramFocus: p.diagramFocus })) : parts.filter((p) => p.lessonId === l.id)).slice(0, 60),
+        })),
         material: (await refsWithDocs(lesson.id, course.id)).map((r) => ({ documentId: r.documentId, fileName: r.fileName, from: r.fromUnit, to: Math.min(r.toUnit, r.units.length || r.toUnit) })),
         exams: exams.map((e) => ({ ...e, open: e.id === input.examId })),
       };
       const out = await ai.generateObject(
         { userId: owner.id, feature: 'lesson_assistant' },
-        { system: LESSON_ASSISTANT_SYSTEM_PROMPT, messages: [{ role: 'user', content: assistantPrompt(ctx, input.messages) }], temperature: 0.2, maxOutputTokens: 1200 },
+        { system: LESSON_ASSISTANT_SYSTEM_PROMPT, messages: [{ role: 'user', content: assistantPrompt(ctx, input.messages) }], temperature: 0.2, maxOutputTokens: 4000 }, // edits carry a part's full new text
         lessonAssistantOutput,
       );
       const ar = course.language === 'ar';
       return resolveAssistant(out, ctx, {
-        ask: ar ? 'لم أفهم تمامًا. ماذا تريد أن أضيف، وأين؟' : 'I didn’t quite get that. What should I add, and where?',
+        ask: ar ? 'لم أفهم تمامًا. ماذا تريد أن أضيف أو أغيّر، وأين؟' : 'I didn’t quite get that. What should I add or change, and where?',
         published: ar ? 'هذا الاختبار منشور. أعده إلى مسودة أولًا ثم أضف الأسئلة.' : 'That exam is published. Take it back to draft first, then add questions.',
       });
     },
@@ -614,7 +623,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       const last = page.at(-1);
       const stats = await cardStats(page.map((r) => r.c.id));
       return {
-        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null, ...(stats.get(r.c.id) ?? { partCount: 0, learnerCount: 0, avgProgress: null }) })),
+        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null, ...(stats.get(r.c.id) ?? { partCount: 0, learnerCount: 0, avgProgress: null, lessons: [] }) })),
         nextCursor: rows.length > limit && last ? Buffer.from(`${last.c.createdAt.toISOString()}|${last.c.id}`).toString('base64url') : null,
       };
     },
@@ -769,8 +778,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
     async getImage(owner: Owner & { role: Role }, courseId: string, slot: CourseImageSlot) {
       const c = await visibleCourse(owner, courseId);
       const [img] = await db.select().from(courseImages).where(and(eq(courseImages.courseId, c.id), eq(courseImages.slot, slot))).limit(1);
-      if (!img) throw notFound();
-      return { mimeType: IMAGE_MIME[img.kind as keyof typeof IMAGE_MIME], bytes: img.content };
+      const bytes = img ? await images.read(img) : null;
+      if (!img || !bytes) throw notFound();
+      return { mimeType: IMAGE_MIME[img.kind as keyof typeof IMAGE_MIME], bytes };
     },
 
     /** Teacher's own image (png/jpeg/webp by content, at most MAX_COURSE_IMAGE_BYTES); replaces the slot's image. */
@@ -801,7 +811,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       if (!c || (await imageTimes(c.id))[slot === 'logo' ? 'logoAt' : 'bannerAt']) return;
       try {
         const { kind, bytes } = await drawImage(c.ownerId, slot, c);
-        await db.insert(courseImages).values({ courseId: c.id, slot, kind, source: 'ai', content: bytes }).onConflictDoNothing();
+        await images.save(c.id, slot, { kind, bytes }, 'ai', true);
       } catch {
         // ponytail: no retry; the course keeps its placeholder and the teacher can generate or upload one in settings.
       }
@@ -818,6 +828,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, onA
       }
       await videos?.removeFiles({ courseId });
       await ai.removeSpeech({ courseId });
+      await images.removeCourse(courseId);
       await db.delete(courses).where(eq(courses.id, courseId));
     },
 

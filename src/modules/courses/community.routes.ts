@@ -1,6 +1,7 @@
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { RATINGS } from './evaluation.js';
+import { IMAGE_MIME } from './references.js';
 import { CERTIFICATE_TEMPLATES } from './courses.schemas.js';
 import { requireUser } from '../../shared/http/access.js';
 import type { CommunityService } from './community.service.js';
@@ -20,6 +21,7 @@ const courseCard = z.object({
   logoAt: z.string().nullable(),
   bannerAt: z.string().nullable(),
   lessonCount: z.number().int(),
+  lessons: z.array(z.string()),
   grade: z.string(),
   owner: z.object({ id: z.uuid(), displayName: z.string(), role: z.enum(['admin', 'teacher', 'student', 'organization']) }),
 });
@@ -74,6 +76,32 @@ export const communityRoutes: FastifyPluginAsyncZod<{ community: CommunityServic
       },
     },
     (req) => community.catalog(requireUser(req), { cursor: req.query.cursor, templates: req.query.templates === '1' }),
+  );
+  // Signed-out visitors: the listed courses only, without owner ids, images or membership.
+  app.get(
+    '/public/catalog',
+    {
+      config: { access: 'public', rateLimit: { max: 60, timeWindow: '1 minute' } },
+      schema: {
+        tags,
+        querystring: z.object({ cursor: z.string().max(200).optional() }),
+        response: { 200: z.object({ items: z.array(courseCard.pick({ id: true, title: true, description: true, language: true, grade: true, lessonCount: true, logoAt: true, bannerAt: true }).extend({ teacher: z.string() })), nextCursor: z.string().nullable() }) },
+      },
+    },
+    (req) => community.publicCatalog(req.query.cursor),
+  );
+  app.get(
+    '/public/courses/:id/images/:slot',
+    { config: { access: 'public', rateLimit: { max: 120, timeWindow: '1 minute' } }, schema: { tags, params: z.object({ id: z.uuid(), slot: z.enum(['logo', 'banner']) }) } },
+    async (req, reply) => {
+      const img = await community.publicImage(req.params.id, req.params.slot);
+      return reply
+        .header('content-type', IMAGE_MIME[img.kind as keyof typeof IMAGE_MIME])
+        .header('x-content-type-options', 'nosniff')
+        .header('content-security-policy', "default-src 'none'; sandbox")
+        .header('cache-control', 'private, no-store')
+        .send(img.content);
+    },
   );
   app.get('/courses/:id/overview', { config: anyone, schema: { tags, params: idParam, response: { 200: overview } } }, (req) => community.overview(requireUser(req), req.params.id));
   app.post(

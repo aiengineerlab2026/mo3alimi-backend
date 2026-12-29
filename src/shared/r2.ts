@@ -9,8 +9,8 @@ export interface BlobStore {
   remove(key: string): Promise<void>;
 }
 
-/** Keys are server-generated (`<course uuid>/<section uuid>/<sha256>.wav`); anything else is refused. */
-const SAFE_KEY = /^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f]{64}\.wav$/;
+/** Keys are server-generated (narration: `<course uuid>/<section uuid>/<sha256>.wav`); anything else is refused. */
+export const CLIP_KEY = /^[0-9a-f-]{36}\/[0-9a-f-]{36}\/[0-9a-f]{64}\.wav$/;
 const sha256 = (b: string | Buffer) => createHash('sha256').update(b).digest('hex');
 const hmac = (k: string | Buffer, s: string) => createHmac('sha256', k).update(s).digest();
 
@@ -19,11 +19,11 @@ const hmac = (k: string | Buffer, s: string) => createHmac('sha256', k).update(s
  * server and never appear in logs or responses.
  * ponytail: single-object PUT/GET/DELETE only; add multipart if clips ever pass ~100 MB.
  */
-export function r2Store(endpoint: string, bucket: string, accessKeyId: string, secretAccessKey: string, timeoutMs = 30_000): BlobStore {
+export function r2Store(endpoint: string, bucket: string, accessKeyId: string, secretAccessKey: string, timeoutMs = 30_000, safeKey = CLIP_KEY): BlobStore {
   const base = endpoint.replace(/\/+$/, '');
   const host = endpoint ? new URL(base).host : '';
   async function send(method: 'PUT' | 'GET' | 'DELETE', key: string, body?: Buffer, contentType?: string) {
-    if (!SAFE_KEY.test(key)) throw new Error('unsafe storage key');
+    if (!safeKey.test(key)) throw new Error('unsafe storage key');
     const path = `/${bucket}/${key}`;
     const amzDate = new Date().toISOString().replace(/[-:]|\.\d{3}/g, '');
     const date = amzDate.slice(0, 8);
@@ -63,12 +63,12 @@ export function r2Store(endpoint: string, bucket: string, accessKeyId: string, s
 }
 
 /** In-memory store for tests and for running without R2 credentials in development. */
-export function memoryBlobs(): BlobStore & { keys(): string[] } {
+export function memoryBlobs(safeKey = CLIP_KEY): BlobStore & { keys(): string[] } {
   const m = new Map<string, Buffer>();
   return {
     status: 'ready',
     async put(key, body) {
-      if (!SAFE_KEY.test(key)) throw new Error('unsafe storage key');
+      if (!safeKey.test(key)) throw new Error('unsafe storage key');
       m.set(key, body);
     },
     async get(key) {

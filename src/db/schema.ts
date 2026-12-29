@@ -419,7 +419,9 @@ export const courseImages = app
       slot: text('slot').notNull(), // logo | banner
       kind: text('kind').notNull(), // png | jpeg | webp
       source: text('source').notNull(), // upload | ai
-      content: bytea('content').notNull(),
+      // Held in the R2 `courses` bucket under storageKey; content only when R2 is not configured.
+      content: bytea('content'),
+      storageKey: text('storage_key'),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
     (t) => [primaryKey({ columns: [t.courseId, t.slot] })],

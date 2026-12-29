@@ -19,7 +19,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file-if-exists=.env src/db/migrate-cli.ts",
     "db:seed:dev": "tsx --env-file-if-exists=.env src/db/seed-dev.ts",
-    "admin:provision": "tsx --env-file-if-exists=.env src/db/provision-admin.ts"
+    "admin:provision": "tsx --env-file-if-exists=.env src/db/provision-admin.ts",
+    "images:to-r2": "tsx --env-file-if-exists=.env src/db/move-course-images.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",

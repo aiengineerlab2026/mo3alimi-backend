@@ -33,6 +33,8 @@ const schema = z
     // Server-only credentials: never sent to the browser, logs or prompts.
     R2_ENDPOINT: z.union([z.url({ protocol: /^https$/ }), z.literal('')]).default(''),
     R2_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('speeches'),
+    // Course logos and banners (same R2 account and credentials).
+    R2_COURSES_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('courses'),
     R2_ACCESS_KEY_ID: z.string().default(''),
     R2_SECRET_ACCESS_KEY: z.string().default(''),
     MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(2048).default(500),

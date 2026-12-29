@@ -11,6 +11,7 @@ import { LESSON_REVIEW_SYSTEM_PROMPT, LESSON_STORYLINE_SYSTEM_PROMPT } from '../
 import { TITLE_SYSTEM } from '../src/modules/chat/chat.routes.js';
 import { inlineJobs, type JobQueue } from '../src/shared/jobs.js';
 import { memoryBlobs, type BlobStore } from '../src/shared/r2.js';
+import { COURSE_IMAGE_KEY } from '../src/modules/courses/course-images.js';
 import { hashPassword } from '../src/modules/auth/password.js';
 import { TEST_DATABASE_URL } from './global-setup.js';
 
@@ -157,7 +158,7 @@ export function fakeImage(opts: { ready?: boolean } = {}) {
 
 export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage(), blobs: BlobStore = memoryBlobs()): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image, blobs });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image, blobs, courseBlobs: memoryBlobs(COURSE_IMAGE_KEY) });
   await app.ready();
   return app;
 }
