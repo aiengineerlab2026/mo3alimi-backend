@@ -1,11 +1,12 @@
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { courseDocuments, lessonReferences } from '../src/db/schema.js';
+import { courseDocuments, lessonReferences, llmSettings } from '../src/db/schema.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 import { memoryStore } from '../src/shared/storage.js';
 
 resetDbBeforeEach();
+
 
 async function setup(image = fakeImage()) {
   const app = await makeApp({}, [fakeProvider('gemini-flash')], inlineJobs(), fakeEmbedder(), fakeSpeech(), memoryStore(), image);
@@ -51,11 +52,29 @@ describe('part image', () => {
     expect(served.headers['content-type']).toBe('image/png');
   });
 
-  it('never draws an AI image for a question part', async () => {
+  it('draws a question part\'s scenario only: no answer key in the prompt, and it must not show the answer', async () => {
     const { app, image, t, lesson, ask } = await setup();
-    const q = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/parts`, headers: t, payload: { type: 'open_question', title: 'Your turn', content: 'What is 3 plus 2?' } })).json<{ partKey: string }>();
-    expect((await ask(t, q.partKey)).json()).toMatchObject({ error: { code: 'QUESTION_PART_NO_IMAGE' } });
-    expect(image.prompts).toHaveLength(0);
+    const q = (await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/parts`, headers: t, payload: { type: 'open_question', title: 'Your turn', content: 'Mia has 3 apples and gets 2 more. How many now?', expectedAnswer: 'SECRET-KEY five apples' } })).json<{ partKey: string }>();
+    expect((await ask(t, q.partKey)).statusCode).toBe(200);
+    expect(image.prompts[0]).toMatch(/never the answer/);
+    expect(image.prompts[0]).not.toContain('SECRET-KEY');
+  });
+
+  it('after a draft is written, every part without an uploaded visual gets an AI illustration', async () => {
+    const image = fakeImage();
+    const plan = { title: 'Adding', summary: 's', objectives: ['o'], durationMinutes: 10, suggestedAssessments: [], parts: ['introduction', 'concept', 'summary'].map((type) => welcome({ type, title: type, content: 'Three apples and two apples.', narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] })) };
+    const queue = inlineJobs();
+    const app = await makeApp({}, [fakeProvider('gemini-flash', { reply: JSON.stringify(plan) })], queue, fakeEmbedder(), fakeSpeech(), memoryStore(), image);
+    await db.insert(llmSettings).values({ id: 1, activeModelKey: 'gemini-flash' });
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Maths', language: 'en', audience: { targetAudience: 'Grade 1' } } })).json<{ id: string }>();
+    const lesson = (await app.inject({ method: 'POST', url: `/api/v1/courses/${course.id}/lessons`, headers: t, payload: { targetAudience: 'Grade 1', description: 'Adding small numbers' } })).json<{ id: string }>();
+    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
+    await queue.idle();
+    const draft = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<{ draft: { parts: { visuals: unknown[] }[] } | null }>().draft;
+    expect(draft?.parts.map((p) => p.visuals.length)).toEqual([1, 1, 1]);
+    expect(image.prompts).toHaveLength(3);
   });
 
   it('503 when no image model is configured', async () => {

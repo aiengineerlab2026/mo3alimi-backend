@@ -34,7 +34,7 @@ async function setup(plan: object) {
 }
 
 type Visual = { documentId: string; unit: number; kind: string; caption: string };
-type Detail = { parts: { visuals: Visual[] }[]; draft: { parts: { visuals: Visual[] }[]; unusedVisuals: string[] } | null };
+type Detail = { parts: { visuals: Visual[] }[]; draft: { parts: { title: string; visuals: Visual[] }[]; unusedVisuals: string[] } | null };
 
 describe('part visuals', () => {
   it('offers only "shown" references as visuals, maps excerpt ids to pages, drops the rest and reports unused ones', async () => {
@@ -68,12 +68,12 @@ describe('part visuals', () => {
     expect(prompt).toMatch(/<excerpt id="R4" source="notes\.docx[^"]*">/);
 
     const detail = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
-    expect(detail.draft?.parts.map((p) => p.visuals)).toEqual([
+    expect(detail.draft?.parts.slice(0, 2).map((p) => p.visuals)).toEqual([
       [{ documentId: img.id, unit: 1, kind: 'png', caption: 'The force diagram', fileName: 'diagram.png' }],
       [{ documentId: pdf.id, unit: 2, kind: 'pdf', caption: 'Page 2', fileName: 'book.pdf' }],
-      [],
-      [],
     ]);
+    // parts with no uploaded visual get an AI picture
+    for (const p of detail.draft?.parts.slice(2) ?? []) expect(p.visuals.map((v) => v.caption)).toEqual([p.title]);
     expect(detail.draft?.unusedVisuals).toEqual(['unused.png']);
 
     // accepted parts keep them; unchecking "show" hides them without regenerating

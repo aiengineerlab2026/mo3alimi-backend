@@ -38,7 +38,7 @@ import { createVideosService } from './modules/courses/videos.service.js';
 import { localStore, supabaseStore, type ObjectStore } from './shared/storage.js';
 import { tutoringRoutes } from './modules/tutoring/tutoring.routes.js';
 import { createTutoringService } from './modules/tutoring/tutoring.service.js';
-import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, LOGO_JOB, REVOICE_JOB, SPEECH_JOB } from './modules/courses/courses.service.js';
+import { BANNER_JOB, createCoursesService, EXTRACT_JOB, GENERATE_JOB, IMAGES_JOB, LOGO_JOB, REVOICE_JOB, SPEECH_JOB } from './modules/courses/courses.service.js';
 import { r2Store, type BlobStore } from './shared/r2.js';
 import { COURSE_IMAGE_KEY, courseImageFiles } from './modules/courses/course-images.js';
 import { guestRoutes } from './modules/guest/guest.routes.js';
@@ -126,6 +126,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
   await queue.register(SPEECH_JOB, ({ id }) => courses.runSpeech(id));
+  await queue.register(IMAGES_JOB, ({ id }) => courses.runImages(id));
   await queue.register(REVOICE_JOB, ({ id }) => courses.runRevoice(id));
   ai.hooks.narratorChanged = async (ids) => {
     for (const courseId of ids) await courses.revoiceCourse(courseId);

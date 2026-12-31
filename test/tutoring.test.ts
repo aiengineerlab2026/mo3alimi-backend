@@ -506,6 +506,7 @@ describe('learning sessions (preview)', () => {
     const plain = v.messages.find((m) => !m.illustration && m.role === 'tutor');
     const url = (mid = msg?.id ?? '') => `/api/v1/learning-sessions/${v.id}/messages/${mid}/illustration`;
 
+    const drawn = image.prompts.length; // the lesson's own part pictures
     const ok = await app.inject({ method: 'POST', url: url(), headers: await login(app, 'teacher1') });
     expect(ok.statusCode).toBe(200);
     expect(ok.headers['content-type']).toBe('image/png');
@@ -520,6 +521,6 @@ describe('learning sessions (preview)', () => {
     expect(other.statusCode).toBe(404);
     expect(other.headers['content-type']).not.toContain('image');
     expect((await app.inject({ method: 'POST', url: url(plain?.id), headers: await login(app, 'teacher1') })).statusCode).toBe(404);
-    expect(image.prompts).toHaveLength(1);
+    expect(image.prompts).toHaveLength(drawn + 1);
   });
 });

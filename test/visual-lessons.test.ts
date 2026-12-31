@@ -41,7 +41,7 @@ async function setup() {
   };
   return { app, provider, queue, t, t2, course, upload };
 }
-type Visual = { documentId: string; unit: number };
+type Visual = { documentId: string; unit: number; caption: string };
 type Detail = { draft: { parts: { title: string; visuals: Visual[] }[] } | null };
 
 describe('visual-driven lessons', () => {
@@ -74,7 +74,7 @@ describe('visual-driven lessons', () => {
 
     let detail = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(detail.draft?.parts[0]?.visuals.map((v) => v.unit)).toEqual([1, 2]);
-    expect(detail.draft?.parts[1]?.visuals).toEqual([]);
+    expect(detail.draft?.parts[1]?.visuals.map((v) => v.caption)).toEqual([detail.draft?.parts[1]?.title]); // AI picture, no upload
 
     // Cached: generating again reads no page.
     await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/draft/discard`, headers: t });
