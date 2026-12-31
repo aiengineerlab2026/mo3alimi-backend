@@ -494,7 +494,7 @@ export const assessments = app
       instructions: text('instructions').notNull().default(''),
       source: text('source').notNull(), // manual | ai
       // What the teacher asked the AI for (count, question types); null for manual assessments.
-      generationSpec: jsonb('generation_spec').$type<{ questionCount: number; types: string[] } | null>(),
+      generationSpec: jsonb('generation_spec').$type<{ questionCount: number; types: string[]; lessonPlan?: string } | null>(),
       status: text('status').notNull().default('draft'), // generating | draft | published | failed
       lastError: text('last_error'),
       createdAt: createdAt(),

@@ -4,11 +4,11 @@ import { llmSettings, ttsAudio } from '../src/db/schema.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { memoryBlobs } from '../src/shared/r2.js';
 import { memoryStore } from '../src/shared/storage.js';
-import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, content: string) => ({ type, title: type, content, narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] });
+const part = (type: string, content: string) => welcome({ type, title: type, content, narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] });
 const plan = (words: string) => JSON.stringify({ title: 'T', summary: 's', objectives: ['o'], durationMinutes: 20, suggestedAssessments: [], parts: [part('introduction', `${words} inertia keeps objects moving, part one.`), part('concept', `${words} inertia keeps objects moving, part two.`), part('summary', `${words} inertia keeps objects moving, part three.`)] });
 
 async function setup() {
@@ -34,16 +34,18 @@ describe('lesson narration clips', () => {
   it('narrates every part after generation, stores the clips in object storage, and the player gets them from there', async () => {
     const { app, t, speech, blobs, course, lesson, generate } = await setup();
     await generate('Old');
-    expect(speech.calls).toEqual(expect.arrayContaining(['Old inertia keeps objects moving, part one.', 'Old inertia keeps objects moving, part two.']));
+    expect(speech.calls).toEqual(expect.arrayContaining(['Old inertia keeps objects moving, part two.', 'Old inertia keeps objects moving, part three.']));
+    // The introduction greets the learner by name, so it is spoken per learner on demand, not stored.
+    expect(speech.calls.some((c) => c.includes('part one'))).toBe(false);
     const rows = await db.select().from(ttsAudio).where(eq(ttsAudio.lessonId, lesson.id));
     expect(rows).toHaveLength(speech.calls.length);
     expect(rows.every((r) => r.audio === null && r.storageKey?.startsWith(`${course.id}/${lesson.id}/`))).toBe(true);
     expect(blobs.keys().sort()).toEqual(rows.map((r) => r.storageKey).sort());
 
     const calls = speech.calls.length;
-    const res = await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Old inertia keeps objects moving, part one.' } });
+    const res = await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/speech`, headers: t, payload: { text: 'Old inertia keeps objects moving, part two.' } });
     expect(res.statusCode).toBe(200);
-    expect(res.rawPayload.toString()).toBe('RIFFOld inertia keeps objects moving, part one.');
+    expect(res.rawPayload.toString()).toBe('RIFFOld inertia keeps objects moving, part two.');
     expect(speech.calls).toHaveLength(calls); // served from storage, not synthesised again
   });
 
@@ -53,7 +55,7 @@ describe('lesson narration clips', () => {
     const before = blobs.keys();
     await generate('New');
     const rows = await db.select({ key: ttsAudio.storageKey }).from(ttsAudio).where(eq(ttsAudio.lessonId, lesson.id));
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     expect(blobs.keys().some((k) => before.includes(k))).toBe(false);
     expect(blobs.keys().sort()).toEqual(rows.map((r) => r.key).sort());
   });

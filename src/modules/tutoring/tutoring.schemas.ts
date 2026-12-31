@@ -81,7 +81,11 @@ export const learnerMemory = z.object({
   understood: z.array(z.string()).default([]),
   misconceptions: z.array(z.string()).default([]),
   preferences: z.array(z.string()).default([]),
+  /** What the learner answered to this session's interactive questions (part number in that lesson): personalises later parts. */
+  answers: z.array(z.object({ lessonId: z.string(), part: z.number().int(), text: z.string().max(600) })).default([]),
 });
+/** A part re-framed around the learner's answers (stored on this session's message only, never on the lesson). */
+export const personalizedPart = z.object({ content: z.string().trim().min(1).max(3000), narration: z.string().trim().min(1).max(3000) });
 export type LearnerMemory = z.output<typeof learnerMemory>;
 
 const visual = z.object({ documentId: z.uuid(), unit: z.number().int(), kind: z.string(), caption: z.string() });

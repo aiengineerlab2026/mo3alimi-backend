@@ -3,11 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { courses, llmSettings } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeProvider, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string) => ({ type, title: type, content: 'c', narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [] });
+const part = (type: string) => welcome({ type, title: type, content: 'c', narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [] });
 const PLAN = JSON.stringify({ title: 'T', summary: 's', objectives: ['o'], durationMinutes: 20, suggestedAssessments: [], parts: [part('introduction'), part('concept'), part('summary')] });
 const ENGINEERS = { targetAudience: 'First-year engineering faculty students', difficulty: 'advanced', vocabulary: 'technical', depth: null, style: 'practical', prerequisites: 'Calculus I', priorKnowledge: 'Basic Python' };
 

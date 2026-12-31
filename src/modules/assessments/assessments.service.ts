@@ -3,6 +3,7 @@ import { and, asc, count, eq, sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import type { Db } from '../../db/client.js';
 import { assessmentQuestions, assessments, courses, jobs } from '../../db/schema.js';
+import { audit } from '../../shared/audit.js';
 import { AppError, must } from '../../shared/http/errors.js';
 import type { JobQueue } from '../../shared/jobs.js';
 import type { AiService } from '../ai/ai.service.js';
@@ -94,7 +95,8 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
     },
 
     /** Only on the teacher's explicit request: creates a draft placeholder and queues the AI job. */
-    async requestGeneration(owner: Owner, lessonId: string, input: z.output<typeof generateAssessmentBody>, idempotencyKey?: string) {
+    /** `lessonPlan`: the lesson's storyline, so an exam made with a new lesson is written beside its parts, not after. */
+    async requestGeneration(owner: Owner, lessonId: string, input: z.output<typeof generateAssessmentBody>, idempotencyKey?: string, lessonPlan?: string) {
       const { lesson, parts } = await coursesSvc.ownedLesson(owner, lessonId);
       if (idempotencyKey) {
         const [prior] = await db.select().from(jobs).where(and(eq(jobs.ownerId, owner.id), eq(jobs.idempotencyKey, idempotencyKey))).limit(1);
@@ -104,11 +106,11 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
           return view(a.id);
         }
       }
-      if (!parts.length && input.instructions.trim().length < 10) throw new AppError(422, 'ASSESSMENT_NEEDS_CONTENT', 'Generate the lesson first, or describe what the assessment should cover');
+      if (!parts.length && !lessonPlan && input.instructions.trim().length < 10) throw new AppError(422, 'ASSESSMENT_NEEDS_CONTENT', 'Generate the lesson first, or describe what the assessment should cover');
       const id = await db.transaction(async (tx) => {
         const [a] = await tx
           .insert(assessments)
-          .values({ courseId: lesson.courseId, lessonId: lesson.id, title: input.title || lesson.title || 'Assessment', instructions: input.instructions, source: 'ai', status: 'generating', generationSpec: { questionCount: input.questionCount, types: input.types } })
+          .values({ courseId: lesson.courseId, lessonId: lesson.id, title: input.title || lesson.title || 'Assessment', instructions: input.instructions, source: 'ai', status: 'generating', generationSpec: { questionCount: input.questionCount, types: input.types, ...(lessonPlan && { lessonPlan: lessonPlan.slice(0, CONTEXT_CHARS) }) } })
           .returning({ id: assessments.id });
         const aid = must(a).id;
         const [j] = await tx.insert(jobs).values({ kind: ASSESSMENT_JOB, ownerId: owner.id, targetId: aid, idempotencyKey: idempotencyKey ?? null }).returning({ id: jobs.id });
@@ -144,7 +146,7 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
                   `<section title="${lesson.title.replace(/"/g, '')}">`,
                   audiencePrompt(effectiveAudience(readAudience(course.audience), lesson.targetAudience, readOverride(lesson.audienceOverride))),
                   lesson.objectives.length ? `<objectives>\n${lesson.objectives.join('\n')}\n</objectives>` : '',
-                  `<lesson_content>\n${content || lesson.description}\n</lesson_content>`,
+                  `<lesson_content>\n${content || spec.lessonPlan || lesson.description}\n</lesson_content>`,
                   '</section>',
                   `<request question_count="${spec.questionCount}" types="${spec.types.join(',')}" />`,
                   a.instructions ? `<teacher_request>\n${a.instructions}\n</teacher_request>` : '',
@@ -157,6 +159,7 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
             maxOutputTokens: 12_000,
           },
           assessmentPlanSchema,
+          { background: true }, // a job: the longer AI_JOB_TIMEOUT_MS budget (GPT Sol can pass a minute)
         );
         const allowed = new Set(spec.types);
         const qs = plan.questions.filter((q) => allowed.has(q.type)).slice(0, spec.questionCount);
@@ -204,6 +207,18 @@ export function createAssessmentsService(db: Db, ai: AiService, queue: JobQueue,
         .set({ ...(input.title !== undefined && { title: input.title }), ...(input.instructions !== undefined && { instructions: input.instructions }), ...(input.status && { status: input.status }), updatedAt: new Date() })
         .where(eq(assessments.id, a.id));
       return view(a.id);
+    },
+
+    /** Exams go live with their course (no per-exam publish): every complete draft of the course; incomplete ones stay drafts. */
+    async publishDrafts(owner: Owner, courseId: string) {
+      const c = await coursesSvc.ownedCourse(owner, courseId);
+      const drafts = await db.select().from(assessments).where(and(eq(assessments.courseId, c.id), eq(assessments.status, 'draft')));
+      for (const a of drafts) {
+        const qs = await questions(a.id);
+        if (!qs.length || !qs.every(complete)) continue;
+        await db.update(assessments).set({ status: 'published', updatedAt: new Date() }).where(and(eq(assessments.id, a.id), eq(assessments.status, 'draft')));
+        await audit(db, { actorId: owner.id, action: 'assessment.published', targetType: 'assessment', targetId: a.id });
+      }
     },
 
     async remove(owner: Owner, id: string) {

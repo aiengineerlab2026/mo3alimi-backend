@@ -5,11 +5,11 @@ import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from '../src/modules/tutoring/tutoring.prompts.js';
 import { tagReader, toTags } from '../src/modules/chat/student-records.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeEmbedder, fakeProvider, got, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, got, login, makeApp, resetDbBeforeEach, sseEvents, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, title: string, extra: object = {}) => ({
+const part = (type: string, title: string, extra: object = {}) => welcome({
   type, title, content: `${title} content`, narration: `${title} narration`, question: null, options: null, correctOptionId: null, expectedAnswer: null,
   rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [], ...extra,
 });

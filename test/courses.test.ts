@@ -22,7 +22,7 @@ const VALID_PLAN = {
   suggestedAssessments: ['Short quiz on inertia'],
   contextWarning: null,
   parts: [
-    { type: 'introduction', title: 'Why things keep moving', content: 'Have you noticed…', narration: 'Have you ever noticed…', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] },
+    { type: 'introduction', title: 'Why things keep moving', content: 'Welcome, {{name}}! Have you noticed…', narration: 'Welcome, {{name}}! Have you ever noticed…', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [] },
     {
       type: 'multiple_choice',
       title: 'Check',

@@ -5,11 +5,11 @@ import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { chunkText, detectKind, extractUnits } from '../src/modules/courses/references.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { makeDocx, makePdf, makePptx } from './fixtures.js';
-import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, citations: string[] = []) => ({
+const part = (type: string, citations: string[] = []) => welcome({
   type,
   title: type,
   content: 'c',

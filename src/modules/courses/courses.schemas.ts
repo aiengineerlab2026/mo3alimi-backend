@@ -246,6 +246,7 @@ export const lessonView = z.object({
   autoAssessment: z.boolean(),
   contextWarning: z.string().nullable(),
   phase: z.string().nullable().optional(), // generation phase while status = generating
+  phaseAt: z.string().nullable().optional(), // when that phase started (progress estimate)
   askLimit: z.number().int(),
   narrationVoice: z.string().nullable(),
   dueAt: z.date().nullable(),
@@ -403,6 +404,9 @@ export function normalizeLessonPlan(raw: unknown): unknown {
   return o;
 }
 
+/** A welcoming opening: an introduction part that greets the learner by {{name}} on screen and aloud. */
+export const isWelcome = (p: { type: string; content: string; narration: string }) => p.type === 'introduction' && p.content.includes('{{name}}') && p.narration.includes('{{name}}');
+
 export const lessonPlanSchema = z.preprocess(
   normalizeLessonPlan,
   z
@@ -417,6 +421,10 @@ export const lessonPlanSchema = z.preprocess(
     })
     .superRefine((plan, ctx) => {
       // Semantic checks the JSON schema can't express. Failing them makes the output invalid (bounded retry).
+      const intro = plan.parts[0];
+      if (intro && !isWelcome(intro)) {
+        ctx.addIssue({ code: 'custom', path: ['parts', 0], message: 'the first part must be an "introduction" that welcomes the learner by the exact placeholder {{name}} in its content and narration' });
+      }
       plan.parts.forEach((p, i) => {
         if (p.type === 'multiple_choice') {
           if (!p.question || !p.options || !p.options.some((o) => o.id === p.correctOptionId)) {

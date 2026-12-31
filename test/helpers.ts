@@ -191,3 +191,7 @@ export function got<T>(value: T | null | undefined): T {
   if (value == null) throw new Error('expected a value');
   return value;
 }
+
+/** Generated lessons must open by welcoming the learner by {{name}}: fixtures' introductions get the greeting appended (cue offsets stay valid). */
+export const welcome = <P extends { type: string; content: string; narration: string }>(p: P): P =>
+  p.type === 'introduction' && !p.content.includes('{{name}}') ? { ...p, content: `${p.content} Welcome, {{name}}.`, narration: `${p.narration} Welcome, {{name}}.` } : p;

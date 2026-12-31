@@ -20,7 +20,12 @@ export function pgBossJobs(connectionString: string, log: { error: (o: object, m
     log.error({ err }, 'pg-boss error');
   });
   let started: Promise<unknown> | null = null;
-  const start = () => (started ??= boss.start());
+  // A failed start is not cached: the next send or register tries again instead of failing until a restart.
+  const start = () =>
+    (started ??= boss.start().catch((e: unknown) => {
+      started = null;
+      throw e;
+    }));
 
   return {
     async register(name, handler) {

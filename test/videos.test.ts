@@ -3,11 +3,11 @@ import { llmSettings } from '../src/db/schema.js';
 import { TUTOR_CHAT_SYSTEM_PROMPT } from '../src/modules/tutoring/tutoring.prompts.js';
 import { CHUNK_BYTES, memoryStore } from '../src/shared/storage.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeEmbedder, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, title: string) => ({
+const part = (type: string, title: string) => welcome({
   type, title, content: `${title} content`, narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null,
   rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [],
 });

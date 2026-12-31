@@ -6,12 +6,12 @@ import { inlineJobs } from '../src/shared/jobs.js';
 import { PART_REGENERATE_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
 import { LESSON_ASSISTANT_SYSTEM_PROMPT } from '../src/modules/courses/lesson-assistant.js';
 import { makePdf } from './fixtures.js';
-import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 import { memoryStore } from '../src/shared/storage.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, title: string, extra: object = {}) => ({
+const part = (type: string, title: string, extra: object = {}) => welcome({
   type, title, content: `${title} content`, narration: `${title} narration`, question: null, options: null, correctOptionId: null, expectedAnswer: null,
   rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [], ...extra,
 });
@@ -30,7 +30,7 @@ const visualPlan = (prefix: string) => {
     parts: [
       {
         ...p.parts[0],
-        content: INTRO,
+        content: `${INTRO} Welcome, {{name}}.`,
         diagramFocus: { diagramId: 'rag', nodes: [], edges: [], cues: [{ quote: 'the docs arrive', nodes: ['docs'] }, { quote: 'then the index stores', nodes: ['index'], edges: ['e1'] }, { quote: 'not in the text', nodes: ['llm'] }] },
       },
       // Points at a node that does not exist: no diagram, never an arbitrary highlight.
@@ -104,11 +104,11 @@ describe('learning sessions (preview)', () => {
     const res = await start({ lessonId: lessons[0], source: 'draft' });
     expect(res.statusCode).toBe(200);
     const v = res.json<View>();
-    expect(v.part).toMatchObject({ index: 0, total: 3, title: 'A intro', narration: 'A intro narration' });
+    expect(v.part).toMatchObject({ index: 0, total: 3, title: 'A intro', narration: 'A intro narration Welcome, Sara.' });
     expect(v).toMatchObject({ askLimit: 20, asksUsed: 0 });
     // Every explanation part ends with a comprehension check; the syllabus lists titles only.
     expect(v.messages).toEqual([
-      expect.objectContaining({ role: 'tutor', text: 'A intro content', partIndex: 0 }),
+      expect.objectContaining({ role: 'tutor', text: 'A intro content Welcome, Sara.', partIndex: 0 }),
       expect.objectContaining({ role: 'tutor', text: expect.stringContaining('Is that clear?') as unknown }),
     ]);
     expect(v.syllabus).toEqual([{ id: lessons[0], title: expect.any(String) as unknown, parts: ['A intro', 'A check', 'A recap'] }]);

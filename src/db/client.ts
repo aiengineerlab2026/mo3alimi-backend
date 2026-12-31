@@ -22,6 +22,9 @@ export function createDb(cfg: DbConfig | string) {
   // ponytail: 6 + pg-boss's 3 stays under Supabase's session-pooler cap (15 clients) with room for a restart;
   // raise both with the pooler's pool_size, or move this pool to the transaction pooler (6543) when scaling.
   const pool = new pg.Pool({ connectionString: c.url, ssl: sslOptions(c), max: 6, idleTimeoutMillis: 10_000, statement_timeout: 15_000, query_timeout: 15_000 });
+  // An idle client dropped by the server (pooler restart, network blip) is emitted here; unhandled, it would crash
+  // the process. The pool already discards that client and opens a fresh one on the next query.
+  pool.on('error', () => {}); // ponytail: silent; log it once the db module has a logger
   return { db: drizzle(pool, { schema }), pool };
 }
 

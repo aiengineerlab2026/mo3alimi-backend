@@ -547,6 +547,7 @@ export function createExamsService(db: Db, ai: AiService, queue: JobQueue, retri
             maxOutputTokens: 24000, // up to 30 questions with rubrics
           },
           generatedQuestions,
+          { background: true }, // a job: the longer AI_JOB_TIMEOUT_MS budget
         );
         const valid = out.questions
           .filter((q) => req.types.includes(q.type))
@@ -893,6 +894,7 @@ export function createExamsService(db: Db, ai: AiService, queue: JobQueue, retri
               maxOutputTokens: 800,
             },
             gradeOutput,
+            { background: true },
           );
           const marks = roundMarks(out.marks, q.marks);
           await db.update(examAnswers).set({ marks, aiMarks: marks, feedback: plainMath(out.feedback), gradedBy: 'ai', updatedAt: new Date() }).where(and(eq(examAnswers.attemptId, x.attemptId), eq(examAnswers.questionId, x.questionId)));

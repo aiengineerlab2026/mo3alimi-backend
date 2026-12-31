@@ -13,9 +13,9 @@ import { plainMath } from '../courses/plain-math.js';
 import { partMessage } from '../courses/speech-script.js';
 import { languageVariety } from '../courses/lesson-generation-prompts.js';
 import { IMAGE_MIME, imageKind, MAX_IMAGE_BYTES } from '../courses/references.js';
-import { AFTER_LESSON_SYSTEM_PROMPT, QUESTION_VARIANT_SYSTEM_PROMPT, TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
+import { AFTER_LESSON_SYSTEM_PROMPT, PERSONALIZE_PART_SYSTEM_PROMPT, QUESTION_VARIANT_SYSTEM_PROMPT, TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
 import { QUESTION_TYPES } from '../courses/courses.schemas.js';
-import { afterBody, afterOutput, learnerMemory, MAX_ATTEMPTS, questionVariantOutput, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
+import { afterBody, afterOutput, learnerMemory, MAX_ATTEMPTS, personalizedPart, questionVariantOutput, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
 
 /** The signed-in user; `displayName` is only used to personalise what is shown, never sent to the model. */
 type Owner = { id: string; displayName?: string };
@@ -179,9 +179,10 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   const focusOf = (p: LearningPart | undefined): Highlight | null =>
     p?.diagramFocus ? { diagramId: p.diagramFocus.diagramId, nodes: p.diagramFocus.nodes, edges: p.diagramFocus.edges, cues: p.diagramFocus.cues.map(({ at, nodes, edges }) => ({ at, nodes, edges })) } : null;
 
-  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; variant?: Variant | null; practice?: string; clientTurnId?: string }) {
+  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; variant?: Variant | null; adapted?: Personalized | null; practice?: string; clientTurnId?: string }) {
     // `variant` carries the answer key: it is read back only by livePart(), never by the session view.
-    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }), ...(m.variant && { variant: m.variant }), ...(m.practice && { practice: m.practice }) };
+    // `adapted`: the part as re-framed for this learner, so later turns and resumes use the same version.
+    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }), ...(m.variant && { variant: m.variant }), ...(m.adapted && { adapted: m.adapted }), ...(m.practice && { practice: m.practice }) };
     const highlights = Object.keys(extra).length ? { ...(m.highlights ?? {}), ...extra } : (m.highlights ?? null);
     await db.insert(learningMessages).values({ sessionId: s.id, lessonId: s.lessonId, partIndex: s.partIndex, role: m.role, text: m.text, highlights, clientTurnId: m.clientTurnId ?? null });
   }
@@ -221,28 +222,70 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     }
   }
 
+  /** This lesson's answers the part builds on (its usesAnswers), from the session's own memory: never from the client. */
+  const answersFor = (p: LearningPart, memory: LearnerMemory, lessonId: string) =>
+    memory.answers.filter((a) => a.lessonId === lessonId && p.usesAnswers.includes(a.part) && a.text.trim());
+
+  /**
+   * Re-frames a part around what the learner said about themselves, for this session only (the lesson is unchanged).
+   * No usable answer (skipped, none given) or any failure: the part is shown as generated, with its own scenario.
+   */
+  async function personalizePart(owner: Owner, ctx: Context, p: LearningPart, memory: LearnerMemory, lessonId: string): Promise<Personalized | null> {
+    const answers = answersFor(p, memory, lessonId);
+    if (!answers.length) return null;
+    const content = [
+      `<course language="${ctx.course.language}">${neutralize(ctx.course.title, 200)}</course>`,
+      languageVariety(ctx.course.accent),
+      ctx.audience,
+      ctx.lesson.storyline ? `<storyline>\n${neutralize(ctx.lesson.storyline, 2000)}\n</storyline>` : '',
+      `<learner_answers>\n${answers.map((a) => `<asked>${neutralize(ctx.parts[a.part - 1]?.question ?? '', 300)}</asked>\n<answer>${neutralize(a.text, 600)}</answer>`).join('\n')}\n</learner_answers>`,
+      p.visuals[0] ? `<shown_visual>${neutralize(p.visuals[0].caption, 300)}</shown_visual>` : '',
+      `<part type="${p.type}">\ntitle: ${neutralize(p.title, 200)}\ncontent:\n${neutralize(p.content, 3000)}\nnarration:\n${neutralize(p.narration, 3000)}\n</part>`,
+      `<reply_language>${ctx.course.language === 'ar' ? 'Arabic' : 'English'}</reply_language>`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    try {
+      const out = await ai.generateObject(
+        { userId: owner.id, feature: 'tutor_personalize' },
+        { system: PERSONALIZE_PART_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.5, maxOutputTokens: ctx.course.language === 'ar' ? 2500 : 1200 },
+        personalizedPart,
+      );
+      return { content: plainMath(out.content), narration: out.narration };
+    } catch {
+      return null; // ponytail: silent fallback to the generated part, like question variants
+    }
+  }
+
   /** The current part as this session asked it: with the question variant it was given, if any. */
   async function livePart(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, ctx: Context): Promise<LearningPart | undefined> {
     const p = ctx.parts[s.partIndex];
-    if (!p || !QUESTION_TYPES.has(p.type)) return p;
+    if (!p || (!QUESTION_TYPES.has(p.type) && !p.usesAnswers.length)) return p;
     const [m] = await db
       .select({ h: learningMessages.highlights })
       .from(learningMessages)
-      .where(and(eq(learningMessages.sessionId, s.id), eq(learningMessages.lessonId, s.lessonId), eq(learningMessages.partIndex, s.partIndex), sql`${learningMessages.highlights} -> 'variant' is not null`))
+      .where(and(eq(learningMessages.sessionId, s.id), eq(learningMessages.lessonId, s.lessonId), eq(learningMessages.partIndex, s.partIndex), sql`(${learningMessages.highlights} -> 'variant' is not null or ${learningMessages.highlights} -> 'adapted' is not null)`))
       .orderBy(desc(learningMessages.createdAt), desc(learningMessages.id))
       .limit(1);
+    const a = personalizedPart.safeParse(m?.h?.adapted);
     const v = storedVariant.safeParse(m?.h?.variant);
-    return v.success ? { ...p, ...v.data } : p;
+    return { ...p, ...(a.success && a.data), ...(v.success && v.data) };
   }
 
   async function present(owner: Owner, s: Pick<Session, 'id' | 'lessonId' | 'partIndex' | 'memory'>, ctx: Context) {
-    const stored = ctx.parts[s.partIndex];
-    if (!stored) return;
-    const variant = await writeVariant(owner, ctx, stored, learnerMemory.parse(s.memory));
+    const generated = ctx.parts[s.partIndex];
+    if (!generated) return;
+    const memory = learnerMemory.parse(s.memory);
+    // Parts that build on the learner's earlier answers are re-framed around them for this session.
+    const adapted = generated.usesAnswers.length ? await personalizePart(owner, ctx, generated, memory, s.lessonId) : null;
+    const stored = adapted ? { ...generated, ...adapted } : generated;
+    const variant = await writeVariant(owner, ctx, stored, memory);
     const p = variant ? { ...stored, ...variant } : stored;
     // The part's own question is answered right under it: its options, or a text box for an open question.
     const ask: Check | null = p.options?.length ? { kind: 'choice', options: p.options.map((o) => o.text) } : p.question ? { kind: 'text', options: [] } : null;
-    await addMessage(s, { role: 'tutor', text: partMessage(p), highlights: focusOf(p), check: ask, variant });
+    // Cue offsets point into the generated text: a re-framed part keeps its diagram in view without moving cues.
+    const focus = focusOf(p);
+    await addMessage(s, { role: 'tutor', text: partMessage(p), highlights: adapted && focus ? { ...focus, cues: [] } : focus, check: ask, variant, adapted });
     if (!p.question) await addMessage(s, { role: 'tutor', text: CHECK[ctx.course.language], check: { kind: 'clear', options: [] } });
   }
 
@@ -272,7 +315,8 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
             question: p.question,
             options: p.options?.map((o) => ({ id: o.id, text: o.text })) ?? null,
             visuals: p.visuals,
-            narration: p.narration,
+            // Spoken as is by the player: the learner's name is filled in here too.
+            narration: personalize(p.narration, [], firstName(owner.displayName)).text,
             diagramFocus: focusOf(p),
             video,
           }
@@ -376,6 +420,8 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       excerpts.length
         ? `<reference_documents>\n${excerpts.map((t, i) => `<excerpt id="T${i + 1}">\n${t}\n</excerpt>`).join('\n')}\n</reference_documents>\n<source_mode>${ctx.sourceMode === 'references_only' ? 'references_only' : 'references_and_general'}</source_mode>`
         : '',
+      // What they told us about themselves in this lesson, so replies keep the scenario personal.
+      `<learner_answers>\n${memory.answers.filter((a) => a.lessonId === s.lessonId).map((a) => `part ${a.part}: ${neutralize(a.text, 600)}`).join('\n') || '-'}\n</learner_answers>`,
       `<learner_memory>\nunderstood: ${memory.understood.join('; ') || '-'}\nmisconceptions: ${memory.misconceptions.join('; ') || '-'}\npreferences: ${memory.preferences.join('; ') || '-'}\n</learner_memory>`,
       // Earlier lessons' evaluations, so the tutor can build on strengths and revisit weak lessons.
       graded.length ? `<lesson_evaluations>\n${graded.join('\n')}\n</lesson_evaluations>` : '',
@@ -620,6 +666,11 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
             understood: merge(memory.understood, out.memory.understood),
             misconceptions: merge(memory.misconceptions, out.memory.misconceptions),
             preferences: merge(memory.preferences, out.memory.preferences),
+            // An interactive question's answer personalises the parts that use it (latest answer per part wins).
+            answers:
+              part.type === 'interactive_question' && input.action === 'message' && input.text?.trim()
+                ? [...memory.answers.filter((a) => !(a.lessonId === s.lessonId && a.part === s.partIndex + 1)), { lessonId: s.lessonId, part: s.partIndex + 1, text: input.text.trim().slice(0, 600) }].slice(-MEMORY_CAP)
+                : memory.answers,
           },
           attempts: moveOn ? s.attempts : Math.min(MAX_ATTEMPTS, s.attempts + (reexplained ? 1 : 0)),
           updatedAt: new Date(),
@@ -645,6 +696,7 @@ const storedVariant = z.object({
   expectedAnswer: z.string().nullable(),
 });
 type Variant = z.output<typeof storedVariant>;
+type Personalized = z.output<typeof personalizedPart>;
 
 /** The model's answer controls, made safe to show: choices need 2–5 options, other kinds carry none. */
 export function normalizeCheck(c: z.output<typeof tutorTurnOutput>['check']): Check | null {

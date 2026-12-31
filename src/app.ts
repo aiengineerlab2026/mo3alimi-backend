@@ -119,9 +119,9 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
   // Course logos and banners in the R2 `courses` bucket (database when R2 is not configured).
   const courseImages = courseImageFiles(db, deps.courseBlobs ?? r2Store(env.R2_ENDPOINT, env.R2_COURSES_BUCKET, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY, 30_000, COURSE_IMAGE_KEY));
-  const courses = createCoursesService(db, ai, queue, courseImages, async (owner, lessonId) => {
+  const courses = createCoursesService(db, ai, queue, courseImages, async (owner, lessonId, lessonPlan) => {
     if (!late.assessments) throw new Error('assessments service not ready');
-    return late.assessments.requestGeneration(owner, lessonId, generateAssessmentBody.parse({}), `lesson-assessment-${lessonId}`);
+    return late.assessments.requestGeneration(owner, lessonId, generateAssessmentBody.parse({}), `lesson-assessment-${lessonId}`, lessonPlan);
   }, videos);
   await queue.register(GENERATE_JOB, ({ id }) => courses.runGeneration(id));
   await queue.register(EXTRACT_JOB, ({ id }) => courses.runExtraction(id));
@@ -133,6 +133,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await queue.register(LOGO_JOB, ({ id }) => courses.runImage('logo', id));
   await queue.register(BANNER_JOB, ({ id }) => courses.runImage('banner', id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
+  courses.hooks.courseSaved = (owner, courseId) => assessments.publishDrafts(owner, courseId);
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
   const exercises = createExercisesService(db, ai, queue, (user, courseId, query, k) => courses.retrieveForCourse(user, courseId, query, k));
   const tutoring = createTutoringService(db, ai, courses, videos, { start: (user, input) => exercises.practice(user, input), status: (user, ids) => exercises.practiceStatus(user, ids) });

@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { DIAGRAM_REGENERATE_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
 import { inlineJobs } from '../src/shared/jobs.js';
-import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 import { llmSettings } from '../src/db/schema.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, extras: Record<string, unknown> = {}) => ({
+const part = (type: string, extras: Record<string, unknown> = {}) => welcome({
   type,
   title: type,
   content: 'c',

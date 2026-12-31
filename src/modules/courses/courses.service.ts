@@ -96,7 +96,7 @@ const scope = (owner: Owner, level: Level) =>
   level === 'owner' ? eq(courses.ownerId, owner.id) : level === 'teach' ? canTeach(owner.id) : level === 'view' ? (or(canTeach(owner.id), inLibrary(owner.id)) as SQL) : canManage(owner.id);
 
 /** Called after a draft is saved for a lesson whose teacher asked for an AI assessment (wired to the assessments module). */
-export type DraftAcceptedHook = (owner: Owner, lessonId: string) => Promise<unknown>;
+export type DraftAcceptedHook = (owner: Owner, lessonId: string, lessonPlan?: string) => Promise<unknown>;
 
 export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, images: CourseImageFiles, onAutoAssessment?: DraftAcceptedHook, videos?: VideosService) {
   /* ───── scoped loaders: everything is filtered by owner in SQL; not owned ⇒ 404 ───── */
@@ -290,9 +290,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
     const r = must(row);
     const [job] =
       r.s.status === 'generating'
-        ? await db.select({ phase: jobs.phase }).from(jobs).where(eq(jobs.targetId, lessonId)).orderBy(desc(jobs.createdAt)).limit(1)
+        ? await db.select({ phase: jobs.phase, at: jobs.updatedAt }).from(jobs).where(eq(jobs.targetId, lessonId)).orderBy(desc(jobs.createdAt)).limit(1)
         : [];
-    return { ...r.s, audienceOverride: readOverride(r.s.audienceOverride), status: r.s.status as 'draft' | 'generating' | 'review' | 'ready' | 'failed', partCount: r.partCount, references: await lessonRefs(lessonId), phase: job?.phase ?? null };
+    return { ...r.s, audienceOverride: readOverride(r.s.audienceOverride), status: r.s.status as 'draft' | 'generating' | 'review' | 'ready' | 'failed', partCount: r.partCount, references: await lessonRefs(lessonId), phase: job?.phase ?? null, phaseAt: job?.at.toISOString() ?? null };
   }
 
   const lessonRefs = (lessonId: string) =>
@@ -466,7 +466,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
   }
 
   /** Late-bound by the composition root: the caller's own exams on a lesson (the exams module is built after this one). */
-  const hooks: { examsOfLesson?: (owner: Owner, lessonId: string) => Promise<{ id: string; title: string; status: string; totalMarks: number; questions: number }[]> } = {};
+  // courseSaved: the course went live with its saved state (published, or saved while published); its exams follow.
+  const hooks: { examsOfLesson?: (owner: Owner, lessonId: string) => Promise<{ id: string; title: string; status: string; totalMarks: number; questions: number }[]>; courseSaved?: (owner: Owner, courseId: string) => Promise<void> } = {};
 
   return {
     hooks,
@@ -643,9 +644,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
     },
 
     /** For other modules: the owner's lesson with its course and parts; not owned ⇒ 404. */
+    /** For assessments: the saved parts, or the draft's while a new lesson has none saved yet (its exam is written alongside). */
     async ownedLesson(owner: Owner, lessonId: string) {
       const { lesson, course } = await ownLesson(owner, lessonId);
-      return { lesson, course, parts: await listParts(lesson.id) };
+      const saved = await listParts(lesson.id);
+      const draft = saved.length ? null : readDraft(lesson.draftPlan);
+      return { lesson, course, parts: saved.length ? saved : (draft?.parts ?? []).map((p) => ({ title: p.title, content: p.content, question: p.question })) };
     },
 
     /** For other modules: the owner's course; not owned ⇒ 404. */
@@ -1203,6 +1207,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         .orderBy(asc(courseLessons.position));
       for (const s of pending) await this.acceptDraft(owner, s.id);
       if (pending.length) await audit(db, { actorId: owner.id, action: 'course.saved', targetType: 'course', targetId: c.id, metadata: { lessons: pending.length }, ...(ip ? { ip } : {}) });
+      if (c.status === 'published') await hooks.courseSaved?.(owner, c.id);
       return this.getCourse(owner, c.id);
     },
 
@@ -1221,6 +1226,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       }
       await db.update(courses).set({ status: published ? 'published' : 'draft', updatedAt: new Date() }).where(eq(courses.id, c.id));
       await audit(db, { actorId: owner.id, action: published ? 'course.published' : 'course.unpublished', targetType: 'course', targetId: c.id, ...(ip ? { ip } : {}) });
+      if (published) await hooks.courseSaved?.(owner, c.id);
       return this.getCourse(owner, c.id);
     },
 
@@ -1516,7 +1522,14 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         await tx.update(courseLessons).set({ status: 'generating', lastError: null, updatedAt: new Date() }).where(eq(courseLessons.id, lesson.id));
         return must(j);
       });
-      await queue.send(GENERATE_JOB, { id: job.id });
+      try {
+        await queue.send(GENERATE_JOB, { id: job.id });
+      } catch (e) {
+        // Never left "generating" with nothing queued: the teacher sees the failure and can retry.
+        await db.update(jobs).set({ status: 'failed', errorCode: 'QUEUE_UNAVAILABLE', updatedAt: new Date() }).where(eq(jobs.id, job.id));
+        await db.update(courseLessons).set({ status: 'failed', lastError: 'Generation could not be started. Please try again.', updatedAt: new Date() }).where(eq(courseLessons.id, lesson.id));
+        throw e;
+      }
       return asJob(job);
     },
 
@@ -1555,7 +1568,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
           audience: audiencePrompt(effectiveAudience(readAudience(course.audience), lesson.targetAudience, readOverride(lesson.audienceOverride))),
           teacherRequest: neutralizeTags(lesson.description),
           groundingPrompt: grounding.prompt,
-          courseOutline: await courseOutline(course.id, lesson.id),
+          ...(await courseOutline(course.id, lesson.id)),
           teacherStory: teacherStory ? neutralizeTags(teacherStory) : undefined,
           teacherFlow: teacherFlow ? neutralizeTags(teacherFlow) : undefined,
           teacherDiagram: teacherDiagram
@@ -1589,6 +1602,22 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
                 throw e;
               });
         const storyline = teacherStory || (learningPlan ? storylineText(learningPlan) : '');
+        // "Also make an exam": started now from the storyline, so it is written beside the parts. Without a storyline
+        // it waits for the draft below. Two tries: a pooled connection dropped during the AI call can fail the first.
+        const autoExam = async (lessonPlan?: string) => {
+          for (const wait of [0, 2000]) {
+            try {
+              if (wait) await new Promise((r) => setTimeout(r, wait));
+              await onAutoAssessment?.({ id: job.ownerId }, lesson.id, lessonPlan);
+              await db.update(courseLessons).set({ autoAssessment: false }).where(eq(courseLessons.id, lesson.id));
+              return true;
+            } catch {
+              // ponytail: left flagged after both tries, so saving the draft retries it (acceptDraft)
+            }
+          }
+          return false;
+        };
+        const examQueued = lesson.autoAssessment && onAutoAssessment && storyline ? await autoExam(neutralizeTags(storyline)) : false;
 
         // 2. The parts, written from the storyline.
         await setPhase(job.id, 'generating');
@@ -1636,6 +1665,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
           .where(eq(courseLessons.id, lesson.id));
         await db.update(jobs).set({ status: 'succeeded', errorCode: null, updatedAt: new Date() }).where(eq(jobs.id, job.id));
         await queue.send(SPEECH_JOB, { id: job.id });
+        // No storyline to start the exam from earlier: written from this draft now, beside the parts under review.
+        if (lesson.autoAssessment && onAutoAssessment && !examQueued) await autoExam();
       } catch (e) {
         const code = e instanceof AppError ? e.code : 'INTERNAL_ERROR';
         await db.update(jobs).set({ status: 'failed', errorCode: code, updatedAt: new Date() }).where(eq(jobs.id, job.id));
@@ -1912,8 +1943,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       .from(courseLessons)
       .where(eq(courseLessons.courseId, courseId))
       .orderBy(asc(courseLessons.position));
-    if (rows.length < 2) return '';
-    return rows.map((r, i) => (r.id === lessonId ? `${i + 1}. (this lesson)` : `${i + 1}. ${neutralizeTags(r.title || '(untitled)')}${r.summary ? ` — ${neutralizeTags(r.summary)}` : ''}`)).join('\n');
+    const lessonPosition = { number: Math.max(0, rows.findIndex((r) => r.id === lessonId)) + 1, of: Math.max(1, rows.length) };
+    if (rows.length < 2) return { courseOutline: '', lessonPosition };
+    return { courseOutline: rows.map((r, i) => (r.id === lessonId ? `${i + 1}. (this lesson)` : `${i + 1}. ${neutralizeTags(r.title || '(untitled)')}${r.summary ? ` — ${neutralizeTags(r.summary)}` : ''}`)).join('\n'), lessonPosition };
   }
 
   async function setPhase(jobId: string, phase: 'indexing' | 'planning' | 'generating' | 'reviewing') {
@@ -2217,7 +2249,7 @@ const partSchemaFor = (type: string) =>
     { error: `fields do not fit a ${type} part` },
   );
 type LearningPartLike = Pick<LessonDraft['parts'][number], 'type' | 'title' | 'content' | 'question' | 'options' | 'expectedAnswer' | 'diagramFocus' | 'visuals'>;
-type TutorPart = Pick<LessonDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus' | 'material'>;
+type TutorPart = Pick<LessonDraft['parts'][number], 'type' | 'title' | 'content' | 'narration' | 'question' | 'options' | 'correctOptionId' | 'expectedAnswer' | 'rubric' | 'incorrectFeedback' | 'diagramFocus' | 'material' | 'usesAnswers'>;
 export type LearningPart = TutorPart & { key: string; visuals: PartVisual[] };
 const neutralizeTags = (s: string) => s.replace(/<\/?\s*(excerpt|reference_documents|source_mode|teacher_request|teacher_story|teacher_flow|teacher_diagram|target_audience|course_outline|course|current_diagram|parts_using_diagram|part)/gi, '‹$1');
 

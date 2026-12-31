@@ -4,11 +4,11 @@ import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { LESSON_GENERATION_SYSTEM_PROMPT, TUTOR_SYSTEM_PROMPT } from '../src/modules/courses/lesson-generation-prompts.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { makePdf } from './fixtures.js';
-import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
-const part = (type: string, extra: object = {}) => ({
+const part = (type: string, extra: object = {}) => welcome({
   type, title: `${type} title`, content: `${type} content`, narration: `${type} narration`, question: null, options: null, correctOptionId: null, expectedAnswer: null,
   rubric: null, interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals: [], ...extra,
 });

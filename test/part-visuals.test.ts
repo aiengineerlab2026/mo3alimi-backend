@@ -4,12 +4,12 @@ import { courseDocuments, llmSettings } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { makeDocx, makePdf } from './fixtures.js';
-import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach, welcome } from './helpers.js';
 
 resetDbBeforeEach();
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('diagram')]);
-const part = (type: string, visuals: { excerpt: string; caption: string }[] = []) => ({
+const part = (type: string, visuals: { excerpt: string; caption: string }[] = []) => welcome({
   type, title: type, content: 'c', narration: 'n', question: null, options: null, correctOptionId: null, expectedAnswer: null, rubric: null,
   interactionRequired: false, hint: null, correctFeedback: null, incorrectFeedback: null, objectives: [], citations: [], visuals,
 });

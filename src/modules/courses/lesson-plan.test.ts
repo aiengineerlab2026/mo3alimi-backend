@@ -7,7 +7,7 @@ const base = {
   objectives: ['Define inertia'],
   durationMinutes: 25,
   parts: [
-    { type: 'introduction', title: 'Start', content: 'Hello', narration: 'Hello there' },
+    { type: 'introduction', title: 'Start', content: 'Hello {{name}}', narration: 'Hello there, {{name}}' },
     {
       type: 'multiple_choice',
       title: 'Check',
@@ -39,14 +39,14 @@ describe('lessonPlanSchema', () => {
     const parsed = lessonPlanSchema.safeParse({
       ...base,
       parts: [
-        { ...base.parts[0], content: 'Hello ▼ world\n■ item' },
+        { ...base.parts[0], content: 'Hello {{name}} ▼ world\n■ item' },
         base.parts[1],
         base.parts[2],
       ],
     });
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
-    expect(parsed.data.parts[0]?.content).toBe('Hello world\nitem');
+    expect(parsed.data.parts[0]?.content).toBe('Hello {{name}} world\nitem');
     expect(parsed.data.parts[0]?.content).not.toMatch(/[▼■▶◆●]/);
   });
 
