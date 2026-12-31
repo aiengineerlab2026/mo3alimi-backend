@@ -2,7 +2,7 @@ import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { requireUser } from '../../shared/http/access.js';
 import type { TutoringService } from './tutoring.service.js';
-import { sessionView, startSessionBody, turnBody, videoProgressBody } from './tutoring.schemas.js';
+import { afterBody, sessionView, startSessionBody, turnBody, videoProgressBody } from './tutoring.schemas.js';
 
 // Previews start for course owners; members learn through /courses/:id/learn. Sessions are scoped to their user.
 const teacher = { access: { roles: ['teacher', 'admin', 'organization'] as const } };
@@ -26,6 +26,11 @@ export const tutoringRoutes: FastifyPluginAsyncZod<{ tutoring: TutoringService }
     '/learning-sessions/:id/turns',
     { config: { ...anyone, rateLimit: { max: 30, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: turnBody, response: { 200: sessionView } } },
     (req) => tutoring.turn(requireUser(req), req.params.id, req.body),
+  );
+  app.post(
+    '/learning-sessions/:id/after',
+    { config: { ...anyone, rateLimit: { max: 10, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: afterBody, response: { 200: sessionView } } },
+    (req) => tutoring.after(requireUser(req), req.params.id, req.body),
   );
   app.post(
     '/learning-sessions/:id/video',

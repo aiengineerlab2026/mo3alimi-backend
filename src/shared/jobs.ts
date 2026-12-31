@@ -9,8 +9,13 @@ export interface JobQueue {
   stop(): Promise<void>;
 }
 
-export function pgBossJobs(connectionString: string, log: { error: (o: object, m: string) => void }): JobQueue {
-  const boss = new PgBoss({ connectionString, schema: 'pgboss', max: 3 }); // see the pool note in db/client.ts
+/** Local and hosted backends must not share a queue: a worker without this model's keys would fail jobs the other enqueued. */
+export function jobsSchema(nodeEnv: string) {
+  return nodeEnv === 'development' ? 'pgboss_dev' : 'pgboss';
+}
+
+export function pgBossJobs(connectionString: string, log: { error: (o: object, m: string) => void }, schema = 'pgboss'): JobQueue {
+  const boss = new PgBoss({ connectionString, schema, max: 3 }); // see the pool note in db/client.ts
   boss.on('error', (err) => {
     log.error({ err }, 'pg-boss error');
   });

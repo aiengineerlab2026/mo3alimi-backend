@@ -104,6 +104,8 @@ export const lessonAssistBody = z.object({
   task: z.enum(['flow', 'story']),
   description: text(6000).default(''),
   documentIds: z.array(z.uuid()).max(10).default([]),
+  /** Of `documentIds`, the files shown to students during the lesson. */
+  shownIds: z.array(z.uuid()).max(10).default([]),
   sourceMode: z.enum(SOURCE_MODES).optional(),
   /** Reviewed flow text, used when drafting the teaching story. */
   flowText: text(4000).default(''),
@@ -343,8 +345,8 @@ const genPart = z.object({
   citations: z.array(z.string().max(300)).max(10),
   visuals: z
     .array(z.object({ excerpt: z.string().max(8), caption: z.string().max(200) }))
-    .max(1)
-    .describe('At most one excerpt with visual="true" (one page, slide or image) to show on screen while this part is narrated: its id (e.g. "R2") and a short caption. Empty when none fits.'),
+    .max(3)
+    .describe('Excerpts with visual="true" (pages, slides, images or animations) that fit this part, best first (at most 3): the first is shown while the part is narrated and the part is written around it; the others are alternatives the teacher may pick. Each: its id (e.g. "R2") and a short caption. Empty when none fits.'),
   usesAnswers: z
     .array(z.number().int().min(1).max(20))
     .max(4)

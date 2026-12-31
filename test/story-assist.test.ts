@@ -35,4 +35,31 @@ describe('lesson story draft', () => {
     expect(sent).toContain('chlorophyll in the leaf captures light');
     expect(sent.length).toBeLessThan(50_000);
   });
+
+  it('uses both reference documents and the files shown during the lesson, marking what students see', async () => {
+    const provider = fakeProvider('gemini-flash', { reply: () => JSON.stringify({ story: 'Ask the student how a frog jumps along a number line.' }) });
+    const app = await makeApp({}, [provider, fakeProvider('gpt-sol', { ready: false })], inlineJobs(), fakeEmbedder());
+    await db.insert(llmSettings).values({ id: 1, activeModelKey: 'gemini-flash' });
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const course = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Maths', language: 'en', audience: { targetAudience: 'Grade 3' } } })).json<{ id: string }>();
+    const [owner] = await db.select({ id: users.id }).from(users).where(eq(users.username, 'teacher1'));
+    const base = { courseId: course.id, uploadedBy: owner?.id ?? '', sizeBytes: 1, sha256: 'x', status: 'ready' as const, unitCount: 1 };
+    const [book] = await db.insert(courseDocuments).values({ ...base, fileName: 'book.txt', kind: 'txt', units: ['Multiplication is repeated addition.'] }).returning({ id: courseDocuments.id });
+    const [deck] = await db
+      .insert(courseDocuments)
+      .values({ ...base, fileName: 'jumps.pptx', kind: 'pptx', units: ['3 x 4 = ?'], visualNotes: ['A boy jumps 3 steps at a time to 12 on a number line.'] })
+      .returning({ id: courseDocuments.id });
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/v1/courses/${course.id}/lesson-assist`,
+      headers: t,
+      payload: { task: 'story', description: 'Teach 3 x 4 as jumps.', documentIds: [book?.id, deck?.id], shownIds: [deck?.id], sourceMode: 'references_and_general' },
+    });
+    expect(res.statusCode).toBe(200);
+    const sent = (provider.calls.find((c) => (c as LlmRequest).system === LESSON_STORY_ASSIST_SYSTEM_PROMPT) as LlmRequest | undefined)?.messages[0]?.content ?? '';
+    expect(sent).toMatch(/source="book\.txt · 1">\nMultiplication is repeated addition/);
+    expect(sent).toMatch(/source="jumps\.pptx · 1" visual="true">\n3 x 4 = \?\n\[On screen: A boy jumps 3 steps at a time to 12 on a number line\.\]/);
+    expect(sent).not.toMatch(/book\.txt[^>]*visual/);
+  });
 });

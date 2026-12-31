@@ -273,7 +273,7 @@ export const courseLessons = app
 export interface PartVisual {
   documentId: string;
   unit: number; // 1-based page / slide / lesson; 1 for images
-  kind: 'pdf' | 'docx' | 'pptx' | 'txt' | 'png' | 'jpeg' | 'webp';
+  kind: 'pdf' | 'docx' | 'pptx' | 'txt' | 'png' | 'jpeg' | 'webp' | 'gif';
   caption: string;
 }
 
@@ -397,6 +397,9 @@ export const courseDocuments = app
       unitCount: integer('unit_count').notNull().default(0),
       unitLabels: jsonb('unit_labels').$type<string[] | null>(),
       units: jsonb('units').$type<string[]>(),
+      // What each page/slide shows (its pictures, read by the vision model), per unit; null = not read (yet).
+      // Cached so a visual is analysed once: PPTX slides and GIFs at upload, PDF pages the first time a lesson shows them.
+      visualNotes: jsonb('visual_notes').$type<(string | null)[] | null>(),
       flagged: boolean('flagged').notNull().default(false), // possible prompt-injection text found
       // An illustration AI drew for a lesson part, not a teacher's reference upload.
       aiGenerated: boolean('ai_generated').notNull().default(false),
@@ -852,7 +855,7 @@ export const exercises = app
         .notNull()
         .references(() => courses.id, { onDelete: 'cascade' }),
       // Improvement exercises practise one completed lesson's weaknesses for one learner.
-      kind: text('kind').notNull().default('practice'), // practice | improvement
+      kind: text('kind').notNull().default('practice'), // practice | improvement | self (a learner's own)
       lessonId: uuid('lesson_id').references(() => courseLessons.id, { onDelete: 'set null' }),
       title: text('title').notNull().default(''),
       description: text('description').notNull(),

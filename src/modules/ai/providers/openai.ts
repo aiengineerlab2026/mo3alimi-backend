@@ -28,7 +28,7 @@ export function openAiProvider(apiKey: string, modelId: string): LlmProvider {
         stream: true,
         stream_options: { include_usage: true },
         max_completion_tokens: req.maxOutputTokens ?? 4096,
-        ...(req.temperature === undefined ? {} : { temperature: req.temperature }),
+        // ponytail: no temperature; GPT Sol (reasoning) rejects all but the default 1. Send it per model if a non-reasoning model is configured.
         messages: [
           { role: 'system', content: req.system },
           ...req.messages.map((m) =>

@@ -1,5 +1,5 @@
 import { canTeach } from '../courses/course-access.js';
-import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../../db/client.js';
 import { courseLessons, courseMembers, courses, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, jobs, learningResults, learningSessions, lessonEvaluations, teachingParts, users } from '../../db/schema.js';
@@ -153,11 +153,20 @@ const parseMatches = (s: string | null) => {
  * go, "I can't answer" shows the answer with an explanation. First tries are kept apart from assisted answers.
  * Answer keys reach a learner only for questions they already finished.
  */
+/** Open (not completed) self-practice exercises a learner may hold per course. */
+const SELF_OPEN = 3;
+
 export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, retrieve: Retrieve = async () => []) {
   async function ownCourse(owner: Owner, courseId: string) {
     const [c] = await db.select().from(courses).where(and(eq(courses.id, courseId), canTeach(owner.id))).limit(1);
     if (!c) throw notFound();
     return c;
+  }
+
+  async function memberCourse(user: Owner, courseId: string) {
+    const [row] = await db.select({ c: courses }).from(courses).innerJoin(courseMembers, and(eq(courseMembers.courseId, courses.id), eq(courseMembers.userId, user.id))).where(eq(courses.id, courseId)).limit(1);
+    if (!row) throw notFound();
+    return row.c;
   }
 
   async function ownExercise(owner: Owner, id: string) {
@@ -170,7 +179,8 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
    * Read access to an exercise's progress: its owner, plus whoever teaches its course (the owning organization and
    * the teachers it assigned). Editing, assigning and deleting stay with the owner (`ownExercise`).
    */
-  const canSee = (userId: string) => or(eq(exercises.ownerId, userId), canTeach(userId));
+  // ponytail: a learner's own practice ('self') stays out of teacher views; show it there if teachers ask for it.
+  const canSee = (userId: string) => and(ne(exercises.kind, 'self'), or(eq(exercises.ownerId, userId), canTeach(userId)));
   async function seeExercise(user: Owner, id: string) {
     const [row] = await db.select({ e: exercises }).from(exercises).innerJoin(courses, eq(courses.id, exercises.courseId)).where(and(eq(exercises.id, id), canSee(user.id))).limit(1);
     if (!row) throw notFound();
@@ -462,6 +472,50 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
       return teacherView(owner, id);
     },
 
+    /**
+     * A learner asks for more practice after finishing a lesson: on that lesson (aimed at where they went wrong) or on
+     * the whole course. Owned by the learner and assigned to them alone as soon as it is written.
+     */
+    async practice(user: Owner, input: { courseId: string; lessonId: string | null; focus: string }) {
+      const c = await memberCourse(user, input.courseId);
+      if (input.lessonId && !(await finished(c.id, [input.lessonId], [user.id])).length) throw new AppError(409, 'LESSON_NOT_COMPLETED', 'Finish the lesson first');
+      const open = await db
+        .select({ id: exercises.id, status: exercises.status })
+        .from(exercises)
+        .leftJoin(exerciseAssignments, and(eq(exerciseAssignments.exerciseId, exercises.id), eq(exerciseAssignments.studentId, user.id)))
+        .where(and(eq(exercises.ownerId, user.id), eq(exercises.kind, 'self'), eq(exercises.courseId, c.id), or(isNull(exerciseAssignments.status), ne(exerciseAssignments.status, 'completed'))));
+      const writing = open.find((o) => o.status === 'generating');
+      if (writing) return { id: writing.id }; // a double ask: already being written
+      if (open.filter((o) => o.status !== 'failed').length >= SELF_OPEN) throw new AppError(409, 'PRACTICE_LIMIT', 'Finish your open practice first');
+      const [l] = input.lessonId ? await db.select({ title: courseLessons.title }).from(courseLessons).where(and(eq(courseLessons.id, input.lessonId), eq(courseLessons.courseId, c.id))).limit(1) : [];
+      const [e] = await db
+        .insert(exercises)
+        .values({
+          ownerId: user.id,
+          courseId: c.id,
+          kind: 'self',
+          lessonId: l ? input.lessonId : null,
+          description: l ? `More practice on the lesson "${l.title.slice(0, 200)}", aimed at this learner's weaknesses in it.` : 'More practice across the whole course.',
+          focus: input.focus.slice(0, 500),
+          recipients: [user.id],
+          status: 'generating',
+          assignOnReady: true,
+        })
+        .returning({ id: exercises.id });
+      await enqueue(user, must(e).id);
+      return { id: must(e).id };
+    },
+
+    /** The learner's own practice exercises among `ids`: whether each is written yet, and its assignment once it is. */
+    async practiceStatus(user: Owner, ids: string[]) {
+      if (!ids.length) return [];
+      return db
+        .select({ id: exercises.id, status: exercises.status, assignmentId: exerciseAssignments.id })
+        .from(exercises)
+        .leftJoin(exerciseAssignments, and(eq(exerciseAssignments.exerciseId, exercises.id), eq(exerciseAssignments.studentId, user.id)))
+        .where(and(eq(exercises.ownerId, user.id), eq(exercises.kind, 'self'), inArray(exercises.id, ids)));
+    },
+
     /** A change the teacher asked for in the chat ("easier", "add a question on…"): rewrites the draft. */
     async revise(owner: Owner, id: string, instruction: string) {
       const e = await ownExercise(owner, id);
@@ -479,10 +533,11 @@ export function createExercisesService(db: Db, ai: AiService, queue: JobQueue, r
       try {
         const owner = { id: job.ownerId };
         const e = await ownExercise(owner, job.targetId);
-        const c = await ownCourse(owner, e.courseId);
+        // A learner's own practice is checked against their membership; teacher exercises against teaching rights.
+        const c = e.kind === 'self' ? await memberCourse(owner, e.courseId) : await ownCourse(owner, e.courseId);
         const outline = await db.select({ title: courseLessons.title, summary: courseLessons.summary }).from(courseLessons).where(eq(courseLessons.courseId, c.id)).orderBy(asc(courseLessons.position)).limit(40);
         const current = e.revision ? await questionsOf(e.id) : [];
-        const lesson = e.kind === 'improvement' && e.lessonId && e.recipients[0] ? await improvementContext(e.id, c.id, e.lessonId, e.recipients[0], !e.revision) : null;
+        const lesson = e.kind !== 'practice' && e.lessonId && e.recipients[0] ? await improvementContext(e.id, c.id, e.lessonId, e.recipients[0], !e.revision) : null;
         const plan = await ai.generateObject(
           { userId: owner.id, feature: 'exercise_generation' },
           {

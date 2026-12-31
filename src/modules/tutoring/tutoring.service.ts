@@ -13,9 +13,9 @@ import { plainMath } from '../courses/plain-math.js';
 import { partMessage } from '../courses/speech-script.js';
 import { languageVariety } from '../courses/lesson-generation-prompts.js';
 import { IMAGE_MIME, imageKind, MAX_IMAGE_BYTES } from '../courses/references.js';
-import { QUESTION_VARIANT_SYSTEM_PROMPT, TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
+import { AFTER_LESSON_SYSTEM_PROMPT, QUESTION_VARIANT_SYSTEM_PROMPT, TUTOR_CHAT_SYSTEM_PROMPT } from './tutoring.prompts.js';
 import { QUESTION_TYPES } from '../courses/courses.schemas.js';
-import { learnerMemory, MAX_ATTEMPTS, questionVariantOutput, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
+import { afterBody, afterOutput, learnerMemory, MAX_ATTEMPTS, questionVariantOutput, tutorTurnOutput, type LearnerMemory, type SessionView, type startSessionBody, type turnBody, type videoProgressBody } from './tutoring.schemas.js';
 
 /** The signed-in user; `displayName` is only used to personalise what is shown, never sent to the model. */
 type Owner = { id: string; displayName?: string };
@@ -57,7 +57,17 @@ const CHECK = { ar: 'هل الفكرة واضحة؟', en: 'Is that clear?' };
  * The live tutor: one engine for teacher previews and (once enrolment exists) real learners.
  * Session position, memory and progression are decided here; the model only proposes.
  */
-export function createTutoringService(db: Db, ai: AiService, courses: CoursesService, videos?: VideosService) {
+/** Starts a learner's own practice exercise (the exercises module); absent in setups without exercises. */
+type Practice = {
+  start: (user: Owner, input: { courseId: string; lessonId: string | null; focus: string }) => Promise<{ id: string }>;
+  status: (user: Owner, ids: string[]) => Promise<{ id: string; status: string; assignmentId: string | null }[]>;
+};
+const PRACTICE_REFUSED = {
+  PRACTICE_LIMIT: { ar: 'أكمل تمارينك المفتوحة أولًا، ثم اطلب المزيد.', en: 'Finish your open practice first, then ask for more.' },
+  LESSON_NOT_COMPLETED: { ar: 'أنهِ الدرس أولًا، ثم اطلب المزيد من التمارين.', en: 'Finish the lesson first, then ask for more practice.' },
+};
+
+export function createTutoringService(db: Db, ai: AiService, courses: CoursesService, videos?: VideosService, practice?: Practice) {
   async function ownSession(owner: Owner, id: string) {
     const [s] = await db.select().from(learningSessions).where(and(eq(learningSessions.id, id), eq(learningSessions.userId, owner.id))).limit(1);
     if (!s) throw notFound();
@@ -169,9 +179,9 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
   const focusOf = (p: LearningPart | undefined): Highlight | null =>
     p?.diagramFocus ? { diagramId: p.diagramFocus.diagramId, nodes: p.diagramFocus.nodes, edges: p.diagramFocus.edges, cues: p.diagramFocus.cues.map(({ at, nodes, edges }) => ({ at, nodes, edges })) } : null;
 
-  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; variant?: Variant | null; clientTurnId?: string }) {
+  async function addMessage(s: Pick<Session, 'id' | 'lessonId' | 'partIndex'>, m: { role: 'tutor' | 'learner'; text: string; highlights?: Highlight | null; illustration?: string | null; check?: Check | null; variant?: Variant | null; practice?: string; clientTurnId?: string }) {
     // `variant` carries the answer key: it is read back only by livePart(), never by the session view.
-    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }), ...(m.variant && { variant: m.variant }) };
+    const extra = { ...(m.illustration && { illustration: m.illustration }), ...(m.check && { check: m.check }), ...(m.variant && { variant: m.variant }), ...(m.practice && { practice: m.practice }) };
     const highlights = Object.keys(extra).length ? { ...(m.highlights ?? {}), ...extra } : (m.highlights ?? null);
     await db.insert(learningMessages).values({ sessionId: s.id, lessonId: s.lessonId, partIndex: s.partIndex, role: m.role, text: m.text, highlights, clientTurnId: m.clientTurnId ?? null });
   }
@@ -240,6 +250,8 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
     const c = ctx ?? (await courses.learningContext(owner, s.lessonId, s.source as 'draft' | 'saved'));
     const msgs = await db.select().from(learningMessages).where(eq(learningMessages.sessionId, s.id)).orderBy(desc(learningMessages.createdAt), desc(learningMessages.id)).limit(VIEW_MESSAGES);
     const p = s.status === 'active' ? await livePart(s, c) : undefined;
+    // Practice the tutor started from this chat is played here too, once it is written.
+    const made = practice ? await practice.status(owner, [...new Set(msgs.flatMap((m) => practiceOf(m.highlights) ?? []))]) : [];
     const video = p ? await currentVideo(s, c) : null;
     return {
       id: s.id,
@@ -276,7 +288,7 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
         const h = storedHighlight(m.highlights);
         // Tutor replies say {{name}}; the name is filled in here, for display only (prompts keep the placeholder).
         const shown = m.role === 'tutor' ? personalize(m.text, h?.cues ?? [], firstName(owner.displayName)) : { text: m.text, cues: h?.cues ?? [] };
-        return { id: m.id, role: m.role as 'tutor' | 'learner', text: shown.text, lessonId: m.lessonId, partIndex: m.partIndex, highlights: h && { ...h, cues: shown.cues }, illustration: !!illustrationOf(m.highlights), check: checkView(checkOf(m.highlights)), createdAt: m.createdAt };
+        return { id: m.id, role: m.role as 'tutor' | 'learner', text: shown.text, lessonId: m.lessonId, partIndex: m.partIndex, highlights: h && { ...h, cues: shown.cues }, illustration: !!illustrationOf(m.highlights), finished: m.role === 'tutor' && (m.text === DONE.en || m.text === DONE.ar), practice: practiceView(made.find((x) => x.id === practiceOf(m.highlights))), check: checkView(checkOf(m.highlights)), createdAt: m.createdAt };
       }),
     };
   }
@@ -495,6 +507,51 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       await db.delete(learningSessions).where(eq(learningSessions.id, s.id));
     },
 
+    /**
+     * Once the lesson is finished the learner can keep asking: for more practice (a practice exercise written for them,
+     * on this lesson or the whole course) or for an explanation of the lesson or one of its parts.
+     */
+    async after(owner: Owner, id: string, input: z.output<typeof afterBody>) {
+      const s = await ownSession(owner, id);
+      const [seen] = await db.select({ id: learningMessages.id }).from(learningMessages).where(and(eq(learningMessages.sessionId, s.id), eq(learningMessages.clientTurnId, input.turnId))).limit(1);
+      if (seen) return view(owner, s);
+      if (s.status !== 'finished') throw new AppError(409, 'SESSION_ACTIVE', 'Finish the lesson first');
+      const ctx = await courses.learningContext(owner, s.lessonId, s.source as 'draft' | 'saved');
+      const L = ctx.course.language;
+      await addMessage(s, { role: 'learner', text: input.text, clientTurnId: input.turnId });
+      const content = [
+        `<course language="${L}">${neutralize(ctx.course.title, 200)}</course>`,
+        `<reply_language>${L === 'ar' ? 'Arabic' : 'English'}</reply_language>`,
+        languageVariety(ctx.course.accent),
+        ctx.audience,
+        `<course_outline>\n${ctx.outline.map((o, i) => `${i + 1}. ${neutralize(o.title || '(untitled)', 160)}${o.summary ? ` — ${neutralize(o.summary, 300)}` : ''}`).join('\n')}\n</course_outline>`,
+        `<lesson>${neutralize(ctx.lesson.title, 200)}</lesson>`,
+        ctx.lesson.objectives.length ? `<objectives>\n${ctx.lesson.objectives.map((o) => neutralize(o, 200)).join('\n')}\n</objectives>` : '',
+        `<lesson_parts>\n${ctx.parts.map((p, i) => `${i + 1}. ${neutralize(p.title, 120)}: ${neutralize(p.content, 1200)}`).join('\n')}\n</lesson_parts>`,
+        `<learner_message>\n${neutralize(input.text, 2000)}\n</learner_message>`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const out = await ai.generateObject(
+        { userId: owner.id, feature: 'tutor_chat' },
+        { system: AFTER_LESSON_SYSTEM_PROMPT, messages: [{ role: 'user', content }], temperature: 0.4, maxOutputTokens: L === 'ar' ? 3000 : 1500 },
+        afterOutput,
+      );
+      let reply = out.reply;
+      let started: string | undefined;
+      // Only real learners get exercises (a teacher preview has no membership); the model only picks the scope.
+      if (out.intent === 'practice' && s.kind === 'student' && practice) {
+        try {
+          ({ id: started } = await practice.start(owner, { courseId: ctx.course.id, lessonId: out.scope === 'lesson' ? s.lessonId : null, focus: out.focus }));
+        } catch (err) {
+          if (!(err instanceof AppError) || !(err.code === 'PRACTICE_LIMIT' || err.code === 'LESSON_NOT_COMPLETED')) throw err;
+          reply = PRACTICE_REFUSED[err.code][L];
+        }
+      }
+      await addMessage(s, { role: 'tutor', text: plainMath(reply), ...(started && { practice: started }) });
+      return view(owner, s, ctx);
+    },
+
     async turn(owner: Owner, id: string, input: z.output<typeof turnBody>) {
       const current = await ownSession(owner, id);
       // A retried request (same turn id) gets the current state instead of a second answer.
@@ -622,6 +679,13 @@ const checkView = (c: Check | null) => c && { kind: c.kind, options: c.options.m
 
 /** Old rows stored highlights without cues; read them with an empty cue list. */
 /** The tutor's picture description stored with a reply, if any. */
+function practiceOf(v: unknown): string | null {
+  const x = v && typeof v === 'object' ? (v as { practice?: unknown }).practice : null;
+  return typeof x === 'string' ? x : null;
+}
+const practiceView = (x: { status: string; assignmentId: string | null } | undefined) =>
+  x ? { status: x.status === 'failed' ? ('failed' as const) : x.assignmentId ? ('ready' as const) : ('writing' as const), assignmentId: x.assignmentId } : null;
+
 function illustrationOf(v: unknown): string | null {
   const x = v && typeof v === 'object' ? (v as { illustration?: unknown }).illustration : null;
   return typeof x === 'string' && x.trim() ? x.slice(0, 300) : null;

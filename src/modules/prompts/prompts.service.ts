@@ -30,6 +30,16 @@ export function createPromptsService(db: Db) {
       if (!row) throw notFound();
       await audit(db, { actorId: actor.id, action: 'prompts.deleted', targetType: 'prompt', targetId: id });
     },
+
+    /** Removes every prompt from this caller's catalog at once (already removed ones are skipped). */
+    async removeAll(actor: Actor) {
+      const rows = await db
+        .insert(promptHides)
+        .values([...known].map((promptId) => ({ userId: actor.id, promptId })))
+        .onConflictDoNothing()
+        .returning({ promptId: promptHides.promptId });
+      if (rows.length) await audit(db, { actorId: actor.id, action: 'prompts.deleted_all', targetType: 'prompt', targetId: actor.id, metadata: { count: rows.length } });
+    },
   };
 }
 

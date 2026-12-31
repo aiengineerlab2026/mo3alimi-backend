@@ -308,13 +308,15 @@ describe('course builder: lessons and generation', () => {
     expect((await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t })).json<{ error: { code: string } }>().error.code).toBe('LESSON_NEEDS_TOPIC');
   });
 
-  it('marks the lesson failed when no AI model is active', async () => {
-    const { app, t, queue } = await setup();
+  it('refuses to enqueue generation when no AI model is active', async () => {
+    const { app, t } = await setup();
     const { lesson } = await courseWithLesson(app, t);
-    await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
-    await queue.idle();
+    const res = await app.inject({ method: 'POST', url: `/api/v1/lessons/${lesson.id}/generate`, headers: t });
+    expect(res.statusCode).toBe(503);
+    expect(res.json<{ error: { code: string } }>().error.code).toBe('AI_NOT_CONFIGURED');
     const [row] = await db.select().from(courseLessons).where(eq(courseLessons.id, lesson.id));
-    expect(row).toMatchObject({ status: 'failed', lastError: 'AI_NOT_CONFIGURED' });
+    expect(row?.status).not.toBe('generating');
+    expect(await db.select().from(jobs)).toHaveLength(0);
   });
 
   it('Idempotency-Key returns the same job and never enqueues twice', async () => {

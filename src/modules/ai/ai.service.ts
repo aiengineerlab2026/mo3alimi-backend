@@ -79,7 +79,8 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
   async function removeClips(rows: { key: string; storageKey: string | null }[]) {
     for (const r of rows) {
       // ponytail: one DELETE per object; use S3 DeleteObjects if lessons grow to hundreds of clips.
-      if (r.storageKey) await blobs.remove(r.storageKey);
+      // ponytail: storage down leaves an orphan object rather than blocking the delete (as videos do); add a sweep if orphans pile up.
+      if (r.storageKey) await blobs.remove(r.storageKey).catch(() => {});
       await db.delete(ttsAudio).where(eq(ttsAudio.key, r.key));
     }
   }
@@ -110,7 +111,9 @@ export function createAiService(db: Db, env: Env, providers?: LlmProvider[], emb
     if (!key) throw new AppError(503, 'AI_NOT_CONFIGURED', NOT_CONFIGURED_MESSAGES.none);
     const p = getProvider(key);
     const status = p.status();
-    if (status !== 'ready') throw new AppError(503, 'AI_NOT_CONFIGURED', NOT_CONFIGURED_MESSAGES[status]);
+    // Distinct codes: the model can be selected in the DB while this process still lacks its env (shared DB, another server).
+    if (status === 'missing_credentials') throw new AppError(503, 'AI_MISSING_CREDENTIALS', NOT_CONFIGURED_MESSAGES.missing_credentials);
+    if (status === 'missing_model') throw new AppError(503, 'AI_MISSING_MODEL_ID', NOT_CONFIGURED_MESSAGES.missing_model);
     return p;
   }
 

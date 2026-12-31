@@ -47,7 +47,7 @@ import { promptsRoutes } from './modules/prompts/prompts.routes.js';
 import { voiceRoutes } from './modules/ai/voice.routes.js';
 import { createPromptsService } from './modules/prompts/prompts.service.js';
 import { enforceRouteAccess } from './shared/http/access.js';
-import { pgBossJobs, type JobQueue } from './shared/jobs.js';
+import { jobsSchema, pgBossJobs, type JobQueue } from './shared/jobs.js';
 import { errorHandler, notFoundHandler } from './shared/http/errors.js';
 
 export interface AppDeps {
@@ -107,7 +107,7 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   const ai = createAiService(db, env, deps.llmProviders, deps.embedder, deps.speech, deps.image, deps.blobs);
   let queue = deps.jobs;
   if (!queue) {
-    const boss = pgBossJobs(env.DATABASE_URL, app.log);
+    const boss = pgBossJobs(env.DATABASE_URL, app.log, jobsSchema(env.NODE_ENV));
     queue = boss;
     app.addHook('onClose', () => boss.stop());
   }
@@ -134,8 +134,8 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await queue.register(BANNER_JOB, ({ id }) => courses.runImage('banner', id));
   const assessments = (late.assessments = createAssessmentsService(db, ai, queue, courses));
   await queue.register(ASSESSMENT_JOB, ({ id }) => assessments.runGeneration(id));
-  const tutoring = createTutoringService(db, ai, courses, videos);
   const exercises = createExercisesService(db, ai, queue, (user, courseId, query, k) => courses.retrieveForCourse(user, courseId, query, k));
+  const tutoring = createTutoringService(db, ai, courses, videos, { start: (user, input) => exercises.practice(user, input), status: (user, ids) => exercises.practiceStatus(user, ids) });
   await queue.register(EXERCISE_JOB, ({ id }) => exercises.runGeneration(id));
   const exams = createExamsService(db, ai, queue, (user, courseId, documentIds, query) => courses.retrieveFromDocuments(user, courseId, documentIds, query));
   // The lesson assistant sees the teacher's own exams on the lesson (list is filtered by owner id; the role is unused there).

@@ -140,6 +140,10 @@ export const sessionView = z.object({
       highlights: highlight.nullable(),
       /** The tutor suggested a picture for this reply: the client may ask for it (generated on demand). */
       illustration: z.boolean(),
+      /** The tutor's "you finished this lesson" message: the certificate is shown right after it. */
+      finished: z.boolean(),
+      /** Practice this reply started: played in the same chat once written (`assignmentId` is set then). */
+      practice: z.object({ status: z.enum(['writing', 'ready', 'failed']), assignmentId: z.uuid().nullable() }).nullable(),
       /** How to answer the question this tutor message asks (shown under the latest one); clear = "Is that clear?". */
       check: z.object({ kind: z.enum(['choice', 'yes_no', 'text', 'clear']), options: z.array(z.object({ id: z.string(), text: z.string() })) }).nullable(),
       createdAt: z.date(),
@@ -157,3 +161,15 @@ export const questionVariantOutput = z
     expectedAnswer: z.string().trim().max(1000).nullable().default(null).describe('A model answer the tutor judges against; null for interactive_question.'),
   })
   .refine((v) => (v.options ? v.correctOption !== null && v.correctOption < v.options.length : v.correctOption === null), { error: 'correctOption must point into options' });
+
+/** A follow-up the learner writes once the lesson is finished (more practice, or an explanation). */
+export const afterBody = z.object({
+  turnId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+  text: z.string().trim().min(1).max(2000),
+});
+export const afterOutput = z.object({
+  intent: z.enum(['practice', 'explain', 'other']),
+  scope: z.enum(['lesson', 'course']),
+  focus: z.string().max(500),
+  reply: z.string().trim().min(1).max(6000),
+});

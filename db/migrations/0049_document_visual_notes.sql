@@ -1,0 +1,1 @@
+ALTER TABLE "app"."course_documents" ADD COLUMN "visual_notes" jsonb;

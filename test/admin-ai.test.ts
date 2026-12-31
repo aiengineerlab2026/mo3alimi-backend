@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { aiUsage, auditLogs } from '../src/db/schema.js';
+import { aiUsage, auditLogs, llmSettings } from '../src/db/schema.js';
+import { jobsSchema } from '../src/shared/jobs.js';
 import { FAKE_SECRET, createUser, db, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach, sseEvents } from './helpers.js';
 
 resetDbBeforeEach();
@@ -47,6 +48,18 @@ describe('LLM configuration', () => {
     const { res } = await chat(app, teacher);
     expect(res.statusCode).toBe(503);
     expect(res.json().error.code).toBe('AI_NOT_CONFIGURED');
+    await app.close();
+  });
+
+  it('does not treat a selected model as usable when this server has no credentials for it', async () => {
+    await createUser('admin', 'root');
+    await createUser('teacher', 'nour');
+    await db.insert(llmSettings).values({ id: 1, activeModelKey: 'gpt-sol' });
+    const app = await makeApp(); // default: gpt-sol has no credentials on this process
+    const teacher = await login(app, 'nour');
+    const { res } = await chat(app, teacher);
+    expect(res.statusCode).toBe(503);
+    expect(res.json().error.code).toBe('AI_MISSING_CREDENTIALS');
     await app.close();
   });
 
@@ -142,5 +155,13 @@ describe('conversation isolation', () => {
     const admin = await login(app, 'root');
     expect((await app.inject({ method: 'PUT', url: '/api/v1/admin/ai/voice', headers: admin, payload: { engine: 'gemini' } })).statusCode).toBe(409);
     await app.close();
+  });
+});
+
+describe('job queue isolation', () => {
+  it('uses a separate schema in development so local workers do not take hosted jobs', () => {
+    expect(jobsSchema('development')).toBe('pgboss_dev');
+    expect(jobsSchema('production')).toBe('pgboss');
+    expect(jobsSchema('test')).toBe('pgboss');
   });
 });

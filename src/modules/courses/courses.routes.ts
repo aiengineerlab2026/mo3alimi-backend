@@ -1,3 +1,4 @@
+import { builderBody, courseBuilderView, lessonBuilderView } from './builder-assistant.js';
 import { lessonAssistantBody, lessonAssistantView } from './lesson-assistant.js';
 import type { FastifyReply } from 'fastify';
 import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
@@ -94,6 +95,17 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     '/courses/:id',
     { config: teacher, schema: { tags, params: idParam, response: { 200: z.object({ course: courseView, lessons: z.array(lessonView) }) } } },
     (req) => courses.getCourse(requireUser(req), req.params.id),
+  );
+  // Course and lesson creation from the chat: AI calls, so a tighter limit. They create nothing themselves.
+  app.post(
+    '/courses/builder',
+    { config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } }, schema: { tags, body: builderBody, response: { 200: courseBuilderView } } },
+    (req) => courses.courseBuilder(requireUser(req), req.body),
+  );
+  app.post(
+    '/courses/:id/lesson-builder',
+    { config: { ...teacher, rateLimit: { max: 20, timeWindow: '1 minute' } }, schema: { tags, params: idParam, body: builderBody, response: { 200: lessonBuilderView } } },
+    (req) => courses.lessonBuilder(requireUser(req), req.params.id, req.body),
   );
   // Before a course exists, so not under /courses/:id. AI call: tighter limit than the global one.
   app.post(
@@ -261,6 +273,15 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
     },
     (req) => courses.regeneratePart(requireUser(req), req.params.id, req.params.index),
   );
+  // The teacher shows another of the part's ranked visuals: the part is rewritten around it.
+  app.post(
+    '/lessons/:id/parts/:index/visual',
+    {
+      config: { ...teacher, rateLimit: { max: 10, timeWindow: '1 minute' } },
+      schema: { tags, params: partIndexParams, body: z.object({ documentId: z.uuid(), unit: z.number().int().min(1) }), response: { 200: lessonDetail } },
+    },
+    (req) => courses.regeneratePart(requireUser(req), req.params.id, req.params.index, req.body),
+  );
   app.post(
     '/lessons/:id/diagrams/:diagramId/regenerate',
     {
@@ -317,7 +338,7 @@ export const coursesRoutes: FastifyPluginAsyncZod<{ courses: CoursesService }> =
   // Inline for <img>, but locked down: exact image type, nosniff and a sandboxing CSP.
   app.get(
     '/documents/:id/units/:unit/image',
-    { config: { ...learner, rateLimit: { max: 120, timeWindow: '1 minute' } }, schema: { tags, params: unitParams, response: { 200: z.instanceof(Buffer).describe('image/png | image/jpeg | image/webp') } } },
+    { config: { ...learner, rateLimit: { max: 120, timeWindow: '1 minute' } }, schema: { tags, params: unitParams, response: { 200: z.instanceof(Buffer).describe('image/png | image/jpeg | image/webp | image/gif') } } },
     async (req, reply) => {
       const f = await courses.unitImage(requireUser(req), req.params.id, req.params.unit);
       return reply

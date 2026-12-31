@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { llmSettings } from '../src/db/schema.js';
 import type { LlmRequest } from '../src/modules/ai/llm.js';
 import { detectKind } from '../src/modules/courses/references.js';
+import { makeGif } from './fixtures.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { createUser, db, fakeEmbedder, fakeProvider, login, makeApp, resetDbBeforeEach } from './helpers.js';
 
@@ -49,6 +50,34 @@ describe('image references', () => {
     const req = provider.calls.at(-1) as LlmRequest;
     expect(req.system).toMatch(/untrusted data/);
     expect(req.messages[0]?.images).toEqual([{ mimeType: 'image/png', data: PNG }]);
+  });
+
+  it('reads a GIF from frames in playing order (as PNG) into timed stages, and serves the animation back unchanged', async () => {
+    const reading = { description: 'Four jumps of three on a number line', stages: [{ frame: 1, text: 'start at 0' }, { frame: 2, text: 'jump to 3' }, { frame: 3, text: 'jump to 6' }], text: '3 × 4' };
+    const { provider, upload, docs, app, t } = await setup({ reading });
+    const gif = makeGif(3);
+    expect(detectKind(gif, 'a.gif')).toBe('gif');
+    expect(() => detectKind(gif, 'a.png')).toThrow();
+    expect((await upload('jumps.gif', gif)).statusCode).toBe(202);
+    const [d] = await docs();
+    expect(d).toMatchObject({ kind: 'gif', status: 'ready', unitCount: 1 });
+    const req = provider.calls.at(-1) as LlmRequest;
+    expect(req.system).toMatch(/animated GIF/);
+    expect(req.messages[0]?.content).toContain('frame 2 at 0.5 s');
+    expect(req.messages[0]?.images?.map((i) => i.mimeType)).toEqual(['image/png', 'image/png', 'image/png']);
+    const unit = (await app.inject({ url: `/api/v1/documents/${d?.id ?? ''}/units/1`, headers: t })).json<{ text: string }>().text;
+    expect(unit).toContain('Animation (GIF, 1.5 s, loops): Four jumps of three');
+    expect(unit).toContain('2. (from 0.5 s) jump to 3');
+    const img = await app.inject({ url: `/api/v1/documents/${d?.id ?? ''}/units/1/image`, headers: t });
+    expect(img.headers['content-type']).toBe('image/gif');
+    expect(img.rawPayload.equals(gif)).toBe(true);
+  });
+
+  it('fails a GIF that cannot be decoded instead of reading it', async () => {
+    const { provider, upload, docs } = await setup();
+    await upload('broken.gif', Buffer.from('GIF89a-not-really'));
+    expect(await docs()).toMatchObject([{ kind: 'gif', status: 'failed', errorCode: 'UNREADABLE_FILE' }]);
+    expect(provider.calls).toHaveLength(0);
   });
 
   it('flags instructions found in the image text for the teacher', async () => {

@@ -84,7 +84,7 @@ describe('part visuals', () => {
     expect(after.parts.map((p) => p.visuals.length)).toEqual([0, 1, 0, 0]);
   });
 
-  it('drops forged visuals in teacher draft edits (other course, not shown, out of range) and keeps one page per part', async () => {
+  it('drops forged visuals in teacher draft edits (other course, not shown, out of range) and keeps the ranked rest, shown one first', async () => {
     const plan = { title: 'F', summary: 's', objectives: ['o'], durationMinutes: 20, suggestedAssessments: [], parts: [part('introduction'), part('concept'), part('summary')] };
     const { app, queue, t, course, upload } = await setup(plan);
     const pdf = await upload('book.pdf', makePdf(['one', 'two', 'three']));
@@ -97,7 +97,7 @@ describe('part visuals', () => {
     const v = (documentId: string, unit: number, kind = 'pdf') => ({ documentId, unit, kind, caption: 'x' });
     const parts = draft.parts.map((p, i) => ({ ...p, visuals: i === 0 ? [v(pdf.id, 3), v(foreign.id, 1, 'png'), v(pdf.id, 2), v(pdf.id, 1)] : [] }));
     const res = (await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/draft`, headers: t, payload: { ...draft, parts } })).json<Detail>();
-    expect(res.draft?.parts[0]?.visuals).toEqual([{ ...v(pdf.id, 2), fileName: 'book.pdf' }]);
+    expect(res.draft?.parts[0]?.visuals).toEqual([{ ...v(pdf.id, 2), fileName: 'book.pdf' }, { ...v(pdf.id, 1), fileName: 'book.pdf' }]);
   });
 
   it('shows a PDF page as a PNG and any unit as text, only to the owner', async () => {

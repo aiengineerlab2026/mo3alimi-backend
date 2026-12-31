@@ -67,4 +67,12 @@ describe('lesson narration clips', () => {
     expect(await db.select().from(ttsAudio)).toEqual([]);
     expect((await app.inject({ method: 'DELETE', url: `/api/v1/courses/${course.id}`, headers: t })).statusCode).toBe(204);
   });
+
+  it('object storage being down does not block deleting the lesson', async () => {
+    const { app, t, blobs, lesson, generate } = await setup();
+    await generate('Old');
+    blobs.remove = () => Promise.reject(new Error('fetch failed'));
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/lessons/${lesson.id}`, headers: t })).statusCode).toBe(204);
+    expect(await db.select().from(ttsAudio)).toEqual([]);
+  });
 });

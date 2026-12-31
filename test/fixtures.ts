@@ -1,4 +1,5 @@
 import { strToU8, zipSync } from 'fflate';
+import { GifWriter } from 'omggif';
 
 /** Minimal valid PDF with one text line per page (ASCII only). */
 export function makePdf(pages: string[]) {
@@ -35,7 +36,16 @@ export function makeDocx(paras: { text: string; heading?: boolean }[], opts: { m
 }
 
 /** Slides in display order; file names are deliberately reversed so order must come from sldIdLst. */
-export function makePptx(slides: string[]) {
+/** A tiny animated GIF: `frames` 4×4 frames, 0.5 s each, a different colour each. */
+export function makeGif(frames: number) {
+  const buf = Buffer.alloc(4096);
+  const w = new GifWriter(buf, 4, 4, { palette: [0x000000, 0xff0000, 0x00ff00, 0x0000ff], loop: 0 });
+  for (let i = 0; i < frames; i++) w.addFrame(0, 0, 4, 4, new Array<number>(16).fill(i % 4), { delay: 50 });
+  return Buffer.from(buf.subarray(0, w.end()));
+}
+
+/** `images[i]`: picture bytes placed on slide i (embedded media, as PowerPoint stores them). */
+export function makePptx(slides: string[], images: Buffer[][] = []) {
   const n = slides.length;
   const files: Record<string, Uint8Array> = {
     '[Content_Types].xml': strToU8(types('openxmlformats-officedocument.presentationml.presentation.main+xml')),
@@ -44,6 +54,10 @@ export function makePptx(slides: string[]) {
   };
   slides.forEach((t, i) => {
     files[`ppt/slides/slide${n - i}.xml`] = strToU8(`<p:sld><a:p><a:r><a:t>${esc(t)}</a:t></a:r></a:p></p:sld>`);
+  });
+  images.forEach((imgs, i) => {
+    files[`ppt/slides/_rels/slide${n - i}.xml.rels`] = strToU8(`<Relationships>${imgs.map((_, j) => `<Relationship Id="rIm${j}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/s${i}i${j}.png"/>`).join('')}</Relationships>`);
+    imgs.forEach((b, j) => (files[`ppt/media/s${i}i${j}.png`] = new Uint8Array(b)));
   });
   return Buffer.from(zipSync(files));
 }

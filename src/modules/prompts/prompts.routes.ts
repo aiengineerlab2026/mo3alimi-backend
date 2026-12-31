@@ -12,6 +12,10 @@ export const promptsRoutes: FastifyPluginAsyncZod<{ prompts: PromptsService }> =
     { config: signedIn, schema: { tags: ['prompts'], response: { 200: promptListView } } },
     (req) => prompts.list(requireUser(req)),
   );
+  app.delete('/prompts', { config: signedIn, schema: { tags: ['prompts'] } }, async (req, reply) => {
+    await prompts.removeAll(requireUser(req));
+    return reply.code(204).send();
+  });
   app.delete(
     '/prompts/:id',
     { config: signedIn, schema: { tags: ['prompts'], params: z.object({ id: promptId }) } },
