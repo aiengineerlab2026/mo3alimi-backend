@@ -220,11 +220,14 @@ export const courseView = z.object({
   /** When the logo last changed (cache key), or null when the course has none yet. */
   logoAt: z.string().nullable(),
   bannerAt: z.string().nullable(),
+  /** Short-lived signed link straight to the image in the R2 courses bucket; null = use the images route. */
+  logoUrl: z.string().nullable(),
+  bannerUrl: z.string().nullable(),
   createdAt: z.date(),
   updatedAt: z.date(),
 });
 
-export const courseImageView = z.object({ at: z.string() });
+export const courseImageView = z.object({ at: z.string(), url: z.string().nullable() });
 
 export const lessonView = z.object({
   id: z.uuid(),
@@ -259,7 +262,8 @@ export const lessonView = z.object({
 export const partVisual = z.object({ documentId: z.uuid(), unit: z.number().int().min(1), kind: z.enum(DOC_KINDS), caption: z.string().max(200) });
 const storedVisuals = z.array(partVisual).max(4).default([]); // drafts and parts from before visuals read as none
 /** Read view: the file name is filled in by the server from the lesson's references. */
-const visualView = partVisual.extend({ fileName: z.string().optional() });
+// url: short-lived signed link straight to the file in the R2 courses bucket (still images only); else the units route.
+const visualView = partVisual.extend({ fileName: z.string().optional(), url: z.string().nullable().optional() });
 
 /** Teacher view: includes the private grading fields. Student views (later) must use a separate schema without them. */
 export const teacherPartView = z.object({
@@ -322,6 +326,8 @@ export const documentView = z.object({
   flagged: z.boolean(),
   /** Drawn by AI for a lesson part (listed apart from the teacher's references). */
   aiGenerated: z.boolean(),
+  /** Signed direct link to a still image in the R2 courses bucket (list only); else the units route. */
+  url: z.string().nullable().optional(),
   createdAt: z.date(),
 });
 

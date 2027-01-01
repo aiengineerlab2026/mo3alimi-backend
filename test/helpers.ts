@@ -156,9 +156,9 @@ export function fakeImage(opts: { ready?: boolean } = {}) {
   return image;
 }
 
-export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage(), blobs: BlobStore = memoryBlobs()): Promise<App> {
+export async function makeApp(overrides: Record<string, string> = {}, providers?: LlmProvider[], jobs: JobQueue = inlineJobs(), embedder: Embedder = fakeEmbedder(), speech: SpeechSynth = fakeSpeech(), store: ObjectStore = memoryStore(), image: ImageGen = fakeImage(), blobs: BlobStore = memoryBlobs(), courseBlobs: BlobStore = memoryBlobs(COURSE_IMAGE_KEY)): Promise<App> {
   const env = loadEnv({ LOG_LEVEL: 'silent', NODE_ENV: 'test', CORS_ORIGINS: 'https://app.mo3alimi.test', GEMINI_API_KEY: FAKE_SECRET, ...overrides });
-  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image, blobs, courseBlobs: memoryBlobs(COURSE_IMAGE_KEY) });
+  const app = await buildApp(env, { db, llmProviders: providers ?? [fakeProvider('gemini-flash'), fakeProvider('gpt-sol', { ready: false })], jobs, embedder, speech, store, image, blobs, courseBlobs });
   await app.ready();
   return app;
 }

@@ -20,6 +20,8 @@ const courseCard = z.object({
   visibility: z.enum(['private', 'public']),
   logoAt: z.string().nullable(),
   bannerAt: z.string().nullable(),
+  logoUrl: z.string().nullable(), // signed direct R2 link, or null
+  bannerUrl: z.string().nullable(),
   lessonCount: z.number().int(),
   lessons: z.array(z.string()),
   grade: z.string(),
@@ -85,7 +87,7 @@ export const communityRoutes: FastifyPluginAsyncZod<{ community: CommunityServic
       schema: {
         tags,
         querystring: z.object({ cursor: z.string().max(200).optional() }),
-        response: { 200: z.object({ items: z.array(courseCard.pick({ id: true, title: true, description: true, language: true, grade: true, lessonCount: true, logoAt: true, bannerAt: true }).extend({ teacher: z.string() })), nextCursor: z.string().nullable() }) },
+        response: { 200: z.object({ items: z.array(courseCard.pick({ id: true, title: true, description: true, language: true, grade: true, lessonCount: true, logoAt: true, bannerAt: true, logoUrl: true, bannerUrl: true }).extend({ teacher: z.string() })), nextCursor: z.string().nullable() }) },
       },
     },
     (req) => community.publicCatalog(req.query.cursor),

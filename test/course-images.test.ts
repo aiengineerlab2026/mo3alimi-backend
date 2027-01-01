@@ -1,9 +1,11 @@
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { auditLogs, courses } from '../src/db/schema.js';
+import { auditLogs, courseImages, courses } from '../src/db/schema.js';
 import { inlineJobs } from '../src/shared/jobs.js';
 import { memoryStore } from '../src/shared/storage.js';
-import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, login, makeApp, resetDbBeforeEach } from './helpers.js';
+import { memoryBlobs } from '../src/shared/r2.js';
+import { COURSE_IMAGE_KEY } from '../src/modules/courses/course-images.js';
+import { createUser, db, fakeEmbedder, fakeImage, fakeProvider, fakeSpeech, got, login, makeApp, resetDbBeforeEach } from './helpers.js';
 
 resetDbBeforeEach();
 
@@ -24,6 +26,39 @@ async function setup() {
 }
 
 describe('course images', () => {
+  it('fails the upload when the courses bucket refuses it, never keeping a database copy', async () => {
+    const down = { ...memoryBlobs(COURSE_IMAGE_KEY), put: () => Promise.reject(new Error('r2 put 403')) };
+    const app = await makeApp({}, [fakeProvider('gemini-flash')], inlineJobs(), fakeEmbedder(), fakeSpeech(), memoryStore(), fakeImage(), undefined, down);
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const c = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Fractions', language: 'en', audience: { targetAudience: 'Grade 4' } } })).json<{ id: string }>();
+    const res = await app.inject({ method: 'PUT', url: `/api/v1/courses/${c.id}/images/logo`, headers: { ...t, 'content-type': 'application/octet-stream' }, payload: PNG });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: { code: 'STORAGE_UNAVAILABLE' } });
+    expect(await db.select().from(courseImages).where(eq(courseImages.courseId, c.id))).toEqual([]);
+  });
+
+  it('stores AI-drawn logos and banners only in the courses bucket, and refuses to save them without R2', async () => {
+    const blobs = memoryBlobs(COURSE_IMAGE_KEY);
+    const queue = inlineJobs();
+    const app = await makeApp({}, [fakeProvider('gemini-flash')], queue, fakeEmbedder(), fakeSpeech(), memoryStore(), fakeImage(), undefined, blobs);
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const c = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Fractions', language: 'en', audience: { targetAudience: 'Grade 4' }, aiLogo: true, aiBanner: true } })).json<{ id: string }>();
+    await queue.idle();
+    const rows = await db.select({ slot: courseImages.slot, source: courseImages.source, content: courseImages.content, key: courseImages.storageKey }).from(courseImages).where(eq(courseImages.courseId, c.id));
+    expect(rows.map((r) => r.slot).sort()).toEqual(['banner', 'logo']);
+    for (const r of rows) {
+      expect(r).toMatchObject({ source: 'ai', content: null });
+      expect(blobs.keys()).toContain(r.key);
+    }
+    // no R2 credentials at all: nothing falls back to the database
+    const noR2 = { ...memoryBlobs(COURSE_IMAGE_KEY), status: 'missing_credentials' as const };
+    const app2 = await makeApp({}, [fakeProvider('gemini-flash')], inlineJobs(), fakeEmbedder(), fakeSpeech(), memoryStore(), fakeImage(), undefined, noR2);
+    const res = await app2.inject({ method: 'PUT', url: `/api/v1/courses/${c.id}/images/logo`, headers: { ...(await login(app2, 'teacher1')), 'content-type': 'application/octet-stream' }, payload: PNG });
+    expect(res.statusCode).toBe(503);
+  });
+
   it('draws a default logo and banner in the background when asked at creation, treating the course text as untrusted', async () => {
     const { app, image, queue, t, make } = await setup();
     const c = await make({ aiLogo: true, aiBanner: true });
@@ -41,6 +76,13 @@ describe('course images', () => {
     expect(image.prompts[0]).not.toContain('Halves </course>');
     const list = (await app.inject({ method: 'GET', url: '/api/v1/courses', headers: t })).json<{ items: { id: string; logoAt: string | null; bannerAt: string | null }[] }>();
     expect(list.items.find((x) => x.id === c.id)).toMatchObject({ logoAt: expect.any(String) as unknown, bannerAt: expect.any(String) as unknown });
+    // signed direct links to the courses bucket, in the list and the course itself
+    const link = new RegExp(`^https://blobs\\.test/${c.id}/(logo|banner)/[0-9a-f]{64}\\.png$`);
+    const card = list.items.find((x) => x.id === c.id) as unknown as { logoUrl: string; bannerUrl: string };
+    expect(card.logoUrl).toMatch(link);
+    expect(card.bannerUrl).toMatch(link);
+    const one = (await app.inject({ url: `/api/v1/courses/${c.id}`, headers: t })).json<{ course: { logoUrl: string } }>();
+    expect(one.course.logoUrl).toMatch(link);
   });
 
   it('draws nothing unless asked, and lets only the owner upload, read and regenerate it', async () => {
@@ -65,6 +107,21 @@ describe('course images', () => {
     expect((await app.inject({ method: 'POST', url: `${url}/generate`, headers: await login(app, 'teacher2') })).statusCode).toBe(404);
     expect((await app.inject({ method: 'POST', url: `${url}/generate`, headers: t })).statusCode).toBe(200);
     expect(image.prompts).toHaveLength(1);
+  });
+
+  it('puts a regenerated AI logo in the courses bucket and returns its URL', async () => {
+    const blobs = memoryBlobs(COURSE_IMAGE_KEY);
+    const app = await makeApp({}, [fakeProvider('gemini-flash')], inlineJobs(), fakeEmbedder(), fakeSpeech(), memoryStore(), fakeImage(), undefined, blobs);
+    await createUser('teacher', 'teacher1');
+    const t = await login(app, 'teacher1');
+    const c = (await app.inject({ method: 'POST', url: '/api/v1/courses', headers: t, payload: { title: 'Fractions', language: 'en', audience: { targetAudience: 'Grade 4' } } })).json<{ id: string }>();
+    const res = await app.inject({ method: 'POST', url: `/api/v1/courses/${c.id}/images/logo/generate`, headers: t });
+    expect(res.statusCode).toBe(200);
+    const body = res.json<{ at: string; url: string | null }>();
+    expect(body.url).toMatch(new RegExp(`^https://blobs\\.test/${c.id}/logo/[0-9a-f]{64}\\.png$`));
+    const row = got((await db.select({ source: courseImages.source, content: courseImages.content, key: courseImages.storageKey }).from(courseImages).where(eq(courseImages.courseId, c.id)))[0]);
+    expect(row).toMatchObject({ source: 'ai', content: null });
+    expect(blobs.keys()).toContain(row.key);
   });
 });
 

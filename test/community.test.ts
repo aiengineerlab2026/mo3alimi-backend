@@ -138,7 +138,7 @@ describe('admin library and duplication', () => {
     expect(res.statusCode).toBe(200);
     const items = res.json<{ items: Record<string, unknown>[] }>().items;
     expect(items.map((c) => c.title)).toEqual(['Shown']);
-    expect(Object.keys(items[0] ?? {}).sort()).toEqual(['bannerAt', 'description', 'grade', 'id', 'language', 'lessonCount', 'logoAt', 'teacher', 'title']);
+    expect(Object.keys(items[0] ?? {}).sort()).toEqual(['bannerAt', 'bannerUrl', 'description', 'grade', 'id', 'language', 'lessonCount', 'logoAt', 'logoUrl', 'teacher', 'title']);
     // Signed in, the cards also list lesson titles: the catalog and the teacher's own course list.
     const signedIn = (await app.inject({ url: '/api/v1/catalog', headers: h.t2 })).json<{ items: { id: string; lessons: string[] }[] }>().items;
     expect(signedIn.find((c) => c.id === shown.id)?.lessons).toEqual(['Inertia lesson']);

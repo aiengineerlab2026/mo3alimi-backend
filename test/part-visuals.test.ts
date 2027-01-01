@@ -69,8 +69,9 @@ describe('part visuals', () => {
 
     const detail = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<Detail>();
     expect(detail.draft?.parts.slice(0, 2).map((p) => p.visuals)).toEqual([
-      [{ documentId: img.id, unit: 1, kind: 'png', caption: 'The force diagram', fileName: 'diagram.png' }],
-      [{ documentId: pdf.id, unit: 2, kind: 'pdf', caption: 'Page 2', fileName: 'book.pdf' }],
+      // a still image links straight to the courses bucket; a PDF page is rendered by the units route
+      [{ documentId: img.id, unit: 1, kind: 'png', caption: 'The force diagram', fileName: 'diagram.png', url: expect.stringMatching(new RegExp(`^https://blobs\\.test/[0-9a-f-]{36}/documents/${img.id}\\.png$`)) as string }],
+      [{ documentId: pdf.id, unit: 2, kind: 'pdf', caption: 'Page 2', fileName: 'book.pdf', url: null }],
     ]);
     // parts with no uploaded visual get an AI picture
     for (const p of detail.draft?.parts.slice(2) ?? []) expect(p.visuals.map((v) => v.caption)).toEqual([p.title]);
@@ -97,7 +98,7 @@ describe('part visuals', () => {
     const v = (documentId: string, unit: number, kind = 'pdf') => ({ documentId, unit, kind, caption: 'x' });
     const parts = draft.parts.map((p, i) => ({ ...p, visuals: i === 0 ? [v(pdf.id, 3), v(foreign.id, 1, 'png'), v(pdf.id, 2), v(pdf.id, 1)] : [] }));
     const res = (await app.inject({ method: 'PUT', url: `/api/v1/lessons/${lesson.id}/draft`, headers: t, payload: { ...draft, parts } })).json<Detail>();
-    expect(res.draft?.parts[0]?.visuals).toEqual([{ ...v(pdf.id, 2), fileName: 'book.pdf' }, { ...v(pdf.id, 1), fileName: 'book.pdf' }]);
+    expect(res.draft?.parts[0]?.visuals).toEqual([{ ...v(pdf.id, 2), fileName: 'book.pdf', url: null }, { ...v(pdf.id, 1), fileName: 'book.pdf', url: null }]);
   });
 
   it('shows a PDF page as a PNG and any unit as text, only to the owner', async () => {
@@ -122,11 +123,14 @@ describe('part visuals', () => {
     const { app, t, upload } = await setup({});
     const file = makePdf(['Only page']);
     const pdf = await upload('old.pdf', file);
-    await db.update(courseDocuments).set({ content: null }).where(eq(courseDocuments.id, pdf.id));
+    const stored = async () => (await db.select({ content: courseDocuments.content, key: courseDocuments.storageKey }).from(courseDocuments).where(eq(courseDocuments.id, pdf.id)))[0];
+    expect(await stored()).toEqual({ content: null, key: expect.stringMatching(new RegExp(`^[0-9a-f-]{36}/documents/${pdf.id}\\.pdf$`)) as string }); // in the courses bucket, not the database
+    await db.update(courseDocuments).set({ content: null, storageKey: null }).where(eq(courseDocuments.id, pdf.id));
     expect((await app.inject({ url: `/api/v1/documents/${pdf.id}/units/1`, headers: t })).json()).toMatchObject({ image: false });
     const again = await upload('old.pdf', file);
     expect(again.id).toBe(pdf.id);
     expect((await app.inject({ url: `/api/v1/documents/${pdf.id}/units/1`, headers: t })).json()).toMatchObject({ image: true });
     expect((await app.inject({ url: `/api/v1/documents/${pdf.id}/units/1/image`, headers: t })).statusCode).toBe(200);
+    expect((await stored())?.key).toMatch(new RegExp(`/documents/${pdf.id}\\.pdf$`));
   });
 });

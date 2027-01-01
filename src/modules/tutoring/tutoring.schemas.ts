@@ -88,7 +88,7 @@ export const learnerMemory = z.object({
 export const personalizedPart = z.object({ content: z.string().trim().min(1).max(3000), narration: z.string().trim().min(1).max(3000) });
 export type LearnerMemory = z.output<typeof learnerMemory>;
 
-const visual = z.object({ documentId: z.uuid(), unit: z.number().int(), kind: z.string(), caption: z.string() });
+const visual = z.object({ documentId: z.uuid(), unit: z.number().int(), kind: z.string(), caption: z.string(), url: z.string().nullable().optional() }); // url: signed R2 link
 const cue = z.object({ at: z.number().int(), nodes: z.array(z.string()), edges: z.array(z.string()) });
 /** Diagram elements for a part or message; cues switch them per narration segment (offsets into the message text). */
 const highlight = z.object({ diagramId: z.string().nullable(), nodes: z.array(z.string()), edges: z.array(z.string()), cues: z.array(cue).default([]) });

@@ -100,14 +100,18 @@ const scope = (owner: Owner, level: Level) =>
 /** Called after a draft is saved for a lesson whose teacher asked for an AI assessment (wired to the assessments module). */
 export type DraftAcceptedHook = (owner: Owner, lessonId: string, lessonPlan?: string) => Promise<unknown>;
 
+/** Document kinds served to the browser as the stored file itself (a signed R2 link). */
+const STATIC_KINDS = new Set(['png', 'jpeg', 'webp']);
+
 export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, images: CourseImageFiles, onAutoAssessment?: DraftAcceptedHook, videos?: VideosService) {
   /* ───── scoped loaders: everything is filtered by owner in SQL; not owned ⇒ 404 ───── */
 
   /** When each course image last changed (cache keys), or null when it has none. */
   async function imageTimes(courseId: string) {
-    const rows = await db.select({ slot: courseImages.slot, at: courseImages.updatedAt }).from(courseImages).where(eq(courseImages.courseId, courseId));
+    const rows = await db.select({ slot: courseImages.slot, at: courseImages.updatedAt, key: courseImages.storageKey }).from(courseImages).where(eq(courseImages.courseId, courseId));
     const at = (slot: CourseImageSlot) => rows.find((r) => r.slot === slot)?.at.toISOString() ?? null;
-    return { logoAt: at('logo'), bannerAt: at('banner') };
+    const url = (slot: CourseImageSlot) => images.url(rows.find((r) => r.slot === slot)?.key);
+    return { logoAt: at('logo'), bannerAt: at('banner'), logoUrl: url('logo'), bannerUrl: url('banner') };
   }
 
   /** Draws a course image from its title, description and audience (untrusted: delimited and neutralised). */
@@ -129,8 +133,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
   }
 
   async function saveImage(courseId: string, slot: CourseImageSlot, img: { kind: string; bytes: Buffer }, source: 'upload' | 'ai') {
-    const now = await images.save(courseId, slot, img, source);
-    return { at: (now ?? new Date()).toISOString() };
+    const saved = await images.save(courseId, slot, img, source);
+    const at = (saved?.at ?? new Date()).toISOString();
+    return { at, url: saved ? images.url(saved.key) : null };
   }
 
   /** `manage` (default): owner or editor; `teach`: also assigned teachers; `owner`: the creator only. Others: 404. */
@@ -389,9 +394,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       const notes = [...(r.visualNotes ?? r.units.map(() => null))];
       const todo = Array.from({ length: r.toUnit - r.fromUnit + 1 }, (_, i) => r.fromUnit + i).filter((u) => u <= r.units.length && notes[u - 1] == null).slice(0, MAX_VISUAL_PAGES);
       if (!todo.length) continue;
-      const [doc] = await db.select({ content: courseDocuments.content }).from(courseDocuments).where(eq(courseDocuments.id, r.documentId)).limit(1);
-      if (!doc?.content) continue;
-      const content = doc.content;
+      const [doc] = await db.select({ content: courseDocuments.content, storageKey: courseDocuments.storageKey }).from(courseDocuments).where(eq(courseDocuments.id, r.documentId)).limit(1);
+      const content = doc && (await images.read(doc).catch(() => null));
+      if (!content) continue;
       const pages = await Promise.all(todo.map(async (u) => ({ number: u, text: r.units[u - 1] ?? '', images: [await unpdfRender(content, u).catch(() => null)].filter((b): b is Buffer => !!b) })));
       const read = await readPages(userId, pages.filter((p) => p.images.length));
       if (!read.size) continue;
@@ -419,7 +424,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
    */
   async function allowedVisuals(lessonId: string) {
     const refs = await db
-      .select({ documentId: lessonReferences.documentId, fromUnit: lessonReferences.fromUnit, toUnit: lessonReferences.toUnit, show: lessonReferences.showDuringExplanation, fileName: courseDocuments.fileName })
+      .select({ documentId: lessonReferences.documentId, fromUnit: lessonReferences.fromUnit, toUnit: lessonReferences.toUnit, show: lessonReferences.showDuringExplanation, fileName: courseDocuments.fileName, kind: courseDocuments.kind, storageKey: courseDocuments.storageKey })
       .from(lessonReferences)
       .innerJoin(courseDocuments, eq(courseDocuments.id, lessonReferences.documentId))
       .where(eq(lessonReferences.lessonId, lessonId));
@@ -431,11 +436,21 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         .slice(0, 3) // the shown visual first, then the ranked alternatives the teacher may switch to
         .map(({ documentId, unit, kind, caption }) => ({ documentId, unit, kind, caption })),
     });
+    // Still images get a signed direct link to the courses bucket; PDF pages (rendered) and GIFs (replayed) use the route.
+    const urlOf = (v: PartVisual) => {
+      const r = refOf(v);
+      return r && STATIC_KINDS.has(r.kind) ? images.url(r.storageKey) : null;
+    };
+    /** For responses only: never store these (links expire). */
+    const linked = <T extends { visuals: PartVisual[] }>(p: T) => {
+      const k = keep(p);
+      return { ...k, visuals: k.visuals.map((v) => ({ ...v, url: urlOf(v) })) };
+    };
     const named = <T extends { visuals: PartVisual[] }>(p: T) => {
       const k = keep(p);
-      return { ...k, visuals: k.visuals.map((v) => ({ ...v, fileName: refOf(v)?.fileName ?? '' })) };
+      return { ...k, visuals: k.visuals.map((v) => ({ ...v, fileName: refOf(v)?.fileName ?? '', url: urlOf(v) })) };
     };
-    return { keep, named };
+    return { keep, linked, named };
   }
 
   const modeFor = (refs: unknown[], requested: string | undefined, current = 'general') =>
@@ -531,11 +546,11 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       const { lesson, course, isOwner } = source === 'draft' ? { ...(await ownLesson(owner, lessonId)), isOwner: true } : await learnerLesson(owner, lessonId);
       const draft = readDraft(lesson.draftPlan);
       if (source === 'draft' && (lesson.status !== 'review' || !draft)) throw new AppError(409, 'NO_DRAFT', 'There is no draft to preview');
-      const { keep } = await allowedVisuals(lesson.id);
+      const { linked } = await allowedVisuals(lesson.id);
       const raw: LearningPart[] = source === 'draft' && draft ? draft.parts : (await listParts(lesson.id)).map(asPart);
       // Parts with both a chart focus and visuals keep both: the lesson shows the chart first, then the image/page.
       // Learners see only the chosen visual (the first); the alternatives are for the teacher's review.
-      const parts = raw.map(keep).map((p) => ({ ...p, visuals: p.visuals.slice(0, 1) }));
+      const parts = raw.map(linked).map((p) => ({ ...p, visuals: p.visuals.slice(0, 1) }));
       const rows = await db
         .select({ id: courseLessons.id, position: courseLessons.position, title: courseLessons.title, summary: courseLessons.summary, objectives: courseLessons.objectives })
         .from(courseLessons)
@@ -694,6 +709,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
           lessonCount: countDistinct(courseLessons.id),
           logoAt: sql<Date | null>`max(${courseImages.updatedAt}) filter (where ${courseImages.slot} = 'logo')`.mapWith((v: string | null) => (v ? new Date(v) : null)),
           bannerAt: sql<Date | null>`max(${courseImages.updatedAt}) filter (where ${courseImages.slot} = 'banner')`.mapWith((v: string | null) => (v ? new Date(v) : null)),
+          logoKey: sql<string | null>`max(${courseImages.storageKey}) filter (where ${courseImages.slot} = 'logo')`,
+          bannerKey: sql<string | null>`max(${courseImages.storageKey}) filter (where ${courseImages.slot} = 'banner')`,
         })
         .from(courses)
         .leftJoin(courseLessons, eq(courseLessons.courseId, courses.id))
@@ -706,7 +723,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       const last = page.at(-1);
       const stats = await cardStats(page.map((r) => r.c.id));
       return {
-        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null, ...(stats.get(r.c.id) ?? { partCount: 0, learnerCount: 0, avgProgress: null, lessons: [] }) })),
+        items: page.map((r) => ({ ...r.c, access: r.access ?? 'owner', language: r.c.language as 'ar' | 'en', audience: readAudience(r.c.audience), lessonCount: r.lessonCount, logoAt: r.logoAt?.toISOString() ?? null, bannerAt: r.bannerAt?.toISOString() ?? null, logoUrl: images.url(r.logoKey), bannerUrl: images.url(r.bannerKey), ...(stats.get(r.c.id) ?? { partCount: 0, learnerCount: 0, avgProgress: null, lessons: [] }) })),
         nextCursor: rows.length > limit && last ? Buffer.from(`${last.c.createdAt.toISOString()}|${last.c.id}`).toString('base64url') : null,
       };
     },
@@ -743,7 +760,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       // No logo uploaded: AI draws a default one in the background (the course works without it meanwhile).
       if (input.aiLogo) await queue.send(LOGO_JOB, { id: must(c).id });
       if (input.aiBanner) await queue.send(BANNER_JOB, { id: must(c).id });
-      return { ...must(c), language: input.language, audience: input.audience, lessonCount: 0, logoAt: null, bannerAt: null };
+      return { ...must(c), language: input.language, audience: input.audience, lessonCount: 0, logoAt: null, bannerAt: null, logoUrl: null, bannerUrl: null };
     },
 
     async getCourse(owner: Owner, courseId: string) {
@@ -922,8 +939,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       try {
         const { kind, bytes } = await drawImage(c.ownerId, slot, c);
         await images.save(c.id, slot, { kind, bytes }, 'ai', true);
-      } catch {
-        // ponytail: no retry; the course keeps its placeholder and the teacher can generate or upload one in settings.
+      } catch (e) {
+        // Storage must succeed (AI logos/banners live only in the courses bucket); other failures keep the placeholder.
+        if (e instanceof AppError && e.code === 'STORAGE_UNAVAILABLE') throw e;
       }
     },
 
@@ -1041,10 +1059,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       const kind = imageKind(bytes);
       if (!kind || bytes.length > MAX_IMAGE_BYTES) throw new AppError(502, 'AI_PROVIDER_ERROR', 'The image could not be generated');
       const caption = part.title.slice(0, 200);
+      const docId = randomUUID();
+      const storageKey = await images.putDocument(course.id, docId, kind, bytes); // the courses bucket, before the transaction
       const visual = await db.transaction(async (tx) => {
         const [doc] = await tx
           .insert(courseDocuments)
-          .values({ courseId: course.id, uploadedBy: owner.id, fileName: `AI – ${caption.slice(0, 80) || 'image'}.${kind === 'jpeg' ? 'jpg' : kind}`, kind, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), status: 'ready', aiGenerated: true, unitCount: 1, units: [caption], content: bytes })
+          .values({ id: docId, courseId: course.id, uploadedBy: owner.id, fileName: `AI – ${caption.slice(0, 80) || 'image'}.${kind === 'jpeg' ? 'jpg' : kind}`, kind, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), status: 'ready', aiGenerated: true, unitCount: 1, units: [caption], content: storageKey ? null : bytes, storageKey })
           .returning({ id: courseDocuments.id, fileName: courseDocuments.fileName });
         const d = must(doc);
         await tx.insert(lessonReferences).values({ lessonId: lesson.id, documentId: d.id, fromUnit: 1, toUnit: 1, showDuringExplanation: true });
@@ -1055,7 +1075,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         } else {
           await tx.update(teachingParts).set({ visuals: [v], updatedAt: new Date() }).where(eq(teachingParts.id, must(row).id));
         }
-        return { ...v, fileName: d.fileName };
+        return { ...v, fileName: d.fileName, url: STATIC_KINDS.has(kind) ? images.url(storageKey) : null };
       });
       await audit(db, { actorId: owner.id, action: 'part.image_generated', targetType: 'lesson', targetId: lesson.id, metadata: { partKey: input.partKey, documentId: visual.documentId } });
       return { visual };
@@ -1087,13 +1107,16 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       if (latest?.id !== job.id) return;
       const owner = { id: job.ownerId };
       const own = await ownLesson(owner, job.targetId).catch(() => null);
-      const draft = own ? readDraft(own.lesson.draftPlan) : null;
-      if (!own || !draft) return;
-      for (const p of draft.parts) {
-        if (p.visuals.length) continue;
-        // ponytail: sequential, no retry; parallel batches if a 17-part lesson takes too long
-        await this.partImage(owner, own.lesson.id, { partKey: p.key, source: 'draft' }).catch(() => null);
-      }
+      if (!own) return;
+      // The draft's parts, or the saved ones once the draft was accepted (also re-run on accept, see acceptDraft).
+      const draft = readDraft(own.lesson.draftPlan);
+      const todo = draft
+        ? draft.parts.filter((p) => !p.visuals.length).map((p) => ({ partKey: p.key, source: 'draft' as const }))
+        : (await db.select({ partKey: teachingParts.partKey, visuals: teachingParts.visuals }).from(teachingParts).where(eq(teachingParts.lessonId, own.lesson.id)).orderBy(asc(teachingParts.position)))
+            .filter((p) => !p.visuals.length)
+            .map((p) => ({ partKey: p.partKey, source: 'saved' as const }));
+      // ponytail: sequential, no retry; parallel batches if a 17-part lesson takes too long
+      for (const t of todo) await this.partImage(owner, own.lesson.id, t).catch(() => null);
     },
 
     async runSpeech(jobId: string) {
@@ -1189,6 +1212,9 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       await savePlan(lesson.id, { ...draft, diagrams: bound.diagrams, parts: bound.parts }, lesson.title);
       await cleanVideos(lesson.id);
       await touchCourse(lesson.courseId);
+      // Saved before the pictures were all drawn: the rest are drawn on the saved parts.
+      const [gen] = await db.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.targetId, lesson.id), eq(jobs.kind, GENERATE_JOB))).orderBy(desc(jobs.createdAt)).limit(1);
+      if (gen) await queue.send(IMAGES_JOB, { id: gen.id }).catch(() => {});
       if (lesson.autoAssessment && onAutoAssessment) {
         // One-shot: cleared only once the assessment is queued, so a failure (e.g. quota) retries on the next save.
         await onAutoAssessment(owner, lesson.id);
@@ -1767,8 +1793,8 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
 
     async listDocuments(owner: Owner, courseId: string) {
       const c = await ownCourse(owner, courseId);
-      const rows = await db.select(docColumns).from(courseDocuments).where(eq(courseDocuments.courseId, c.id)).orderBy(desc(courseDocuments.createdAt)).limit(MAX_DOCUMENTS_PER_COURSE);
-      return rows.map(asDocument);
+      const rows = await db.select({ ...docColumns, storageKey: courseDocuments.storageKey }).from(courseDocuments).where(eq(courseDocuments.courseId, c.id)).orderBy(desc(courseDocuments.createdAt)).limit(MAX_DOCUMENTS_PER_COURSE);
+      return rows.map(({ storageKey, ...d }) => ({ ...asDocument(d), url: STATIC_KINDS.has(d.kind) ? images.url(storageKey) : null }));
     },
 
     /** Stores the upload privately until the extraction job has read it; the same file twice in one course is reused. */
@@ -1783,8 +1809,10 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
       const [dup] = await db.select(docColumns).from(courseDocuments).where(and(eq(courseDocuments.courseId, c.id), eq(courseDocuments.sha256, sha256), inArray(courseDocuments.status, ['processing', 'ready']))).limit(1);
       if (dup) {
         // Read before page images were kept, the reused document has no bytes: the same file again restores them.
-        if (isImage(kind) || kind === 'pdf') {
-          await db.update(courseDocuments).set({ content: buf }).where(and(eq(courseDocuments.id, dup.id), eq(courseDocuments.status, 'ready'), isNull(courseDocuments.content)));
+        const [bare] = isImage(kind) || kind === 'pdf' ? await db.select({ id: courseDocuments.id }).from(courseDocuments).where(and(eq(courseDocuments.id, dup.id), eq(courseDocuments.status, 'ready'), isNull(courseDocuments.content), isNull(courseDocuments.storageKey))).limit(1) : [];
+        if (bare) {
+          const storageKey = await images.putDocument(c.id, dup.id, kind, buf);
+          await db.update(courseDocuments).set(storageKey ? { storageKey } : { content: buf }).where(and(eq(courseDocuments.id, dup.id), isNull(courseDocuments.content), isNull(courseDocuments.storageKey)));
         }
         return asDocument(dup);
       }
@@ -1799,16 +1827,17 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
     async unitView(owner: Owner, documentId: string, unit: number) {
       const doc = await readableUnit(owner, documentId, unit);
       if (doc.status !== 'ready' || unit > doc.unitCount) throw notFound();
-      return { kind: doc.kind as DocKind, fileName: doc.fileName, label: doc.unitLabels?.[unit - 1] ?? null, text: doc.units?.[unit - 1] ?? '', image: !!doc.content && (isImage(doc.kind) || doc.kind === 'pdf') };
+      return { kind: doc.kind as DocKind, fileName: doc.fileName, label: doc.unitLabels?.[unit - 1] ?? null, text: doc.units?.[unit - 1] ?? '', image: !!(doc.content ?? doc.storageKey) && (isImage(doc.kind) || doc.kind === 'pdf') };
     },
 
     /** The unit as a picture: the image itself, or a PDF page rendered to PNG. */
     async unitImage(owner: Owner, documentId: string, unit: number) {
       const doc = await readableUnit(owner, documentId, unit);
-      if (doc.status !== 'ready' || !doc.content || unit > doc.unitCount) throw notFound();
-      if (isImage(doc.kind)) return { mimeType: IMAGE_MIME[doc.kind], bytes: doc.content };
-      if (doc.kind === 'pdf') return { mimeType: 'image/png' as const, bytes: await unpdfRender(doc.content, unit) };
-      throw notFound();
+      if (doc.status !== 'ready' || unit > doc.unitCount || !(isImage(doc.kind) || doc.kind === 'pdf')) throw notFound();
+      const bytes = await images.read(doc);
+      if (!bytes) throw notFound();
+      if (isImage(doc.kind)) return { mimeType: IMAGE_MIME[doc.kind], bytes };
+      return { mimeType: 'image/png' as const, bytes: await unpdfRender(bytes, unit) };
     },
 
     async deleteDocument(owner: Owner, documentId: string) {
@@ -1818,6 +1847,7 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         await tx.update(courseLessons).set({ needsReview: sql`${courseLessons.generatedAt} is not null`, updatedAt: new Date() }).where(inArray(courseLessons.id, affected));
         await tx.delete(courseDocuments).where(eq(courseDocuments.id, doc.id)); // cascades chunks and lesson references
       });
+      await images.removeKey(doc.storageKey);
     },
 
     /** Background worker: extracts text per unit, then drops the raw bytes. Parse failures are final (no retry). */
@@ -1837,10 +1867,12 @@ export function createCoursesService(db: Db, ai: AiService, queue: JobQueue, ima
         ]);
         // Slides lose their bytes below: what their pictures show is read now (a failed reading only means none).
         const visualNotes = kind === 'pptx' ? await slideNotes(doc.uploadedBy, doc.content, out.units).catch(() => null) : null;
+        const keep = isImage(kind) || kind === 'pdf';
+        const storageKey = keep ? await images.putDocument(doc.courseId, doc.id, kind, doc.content) : null;
         await db
           .update(courseDocuments)
-          // Images and PDFs keep their bytes: their pages can be shown on screen. Other files keep only the extracted text.
-          .set({ status: 'ready', units: out.units, unitLabels: out.labels, unitCount: out.units.length, flagged: out.flagged || (visualNotes ?? []).some((n) => !!n && looksLikeInjection(n)), visualNotes, content: isImage(kind) || kind === 'pdf' ? doc.content : null, errorCode: null, updatedAt: new Date() })
+          // Images and PDFs keep their bytes (in the courses bucket): their pages can be shown on screen. Other files keep only the extracted text.
+          .set({ status: 'ready', units: out.units, unitLabels: out.labels, unitCount: out.units.length, flagged: out.flagged || (visualNotes ?? []).some((n) => !!n && looksLikeInjection(n)), visualNotes, content: keep && !storageKey ? doc.content : null, storageKey, errorCode: null, updatedAt: new Date() })
           .where(eq(courseDocuments.id, doc.id));
       } catch (e) {
         const code = e instanceof AppError ? e.code : 'UNREADABLE_FILE';
@@ -2237,7 +2269,7 @@ const docColumns = {
   flagged: courseDocuments.flagged,
   createdAt: courseDocuments.createdAt,
 };
-const asDocument = (d: { kind: string; status: string } & Omit<typeof courseDocuments.$inferSelect, 'kind' | 'status' | 'units' | 'content' | 'sha256' | 'uploadedBy' | 'updatedAt' | 'visualNotes'>) => ({
+const asDocument = (d: { kind: string; status: string } & Omit<typeof courseDocuments.$inferSelect, 'kind' | 'status' | 'units' | 'content' | 'storageKey' | 'sha256' | 'uploadedBy' | 'updatedAt' | 'visualNotes'>) => ({
   ...d,
   kind: d.kind as DocKind,
   status: d.status as 'processing' | 'ready' | 'failed',

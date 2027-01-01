@@ -1,0 +1,1 @@
+ALTER TABLE "app"."course_documents" ADD COLUMN "storage_key" text;

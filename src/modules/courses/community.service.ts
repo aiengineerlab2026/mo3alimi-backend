@@ -32,12 +32,13 @@ export function createCommunityService(db: Db, images: CourseImageFiles) {
     const ids = rows.map((c) => c.id);
     const [owners, imgs, counts] = await Promise.all([
       db.select({ id: users.id, displayName: users.displayName, role: users.role }).from(users).where(inArray(users.id, [...new Set(rows.map((c) => c.ownerId))])),
-      db.select({ courseId: courseImages.courseId, slot: courseImages.slot, at: courseImages.updatedAt }).from(courseImages).where(inArray(courseImages.courseId, ids)),
+      db.select({ courseId: courseImages.courseId, slot: courseImages.slot, at: courseImages.updatedAt, key: courseImages.storageKey }).from(courseImages).where(inArray(courseImages.courseId, ids)),
       db.select({ courseId: courseLessons.courseId, title: courseLessons.title }).from(courseLessons).where(inArray(courseLessons.courseId, ids)).orderBy(asc(courseLessons.position)),
     ]);
     return rows.map((c) => {
       const o = owners.find((x) => x.id === c.ownerId);
-      const at = (slot: string) => imgs.find((i) => i.courseId === c.id && i.slot === slot)?.at.toISOString() ?? null;
+      const img = (slot: string) => imgs.find((i) => i.courseId === c.id && i.slot === slot);
+      const at = (slot: string) => img(slot)?.at.toISOString() ?? null;
       return {
         id: c.id,
         title: c.title,
@@ -47,6 +48,8 @@ export function createCommunityService(db: Db, images: CourseImageFiles) {
         visibility: c.visibility,
         logoAt: at('logo'),
         bannerAt: at('banner'),
+        logoUrl: images.url(img('logo')?.key),
+        bannerUrl: images.url(img('banner')?.key),
         lessons: counts.filter((x) => x.courseId === c.id).map((x) => x.title),
         lessonCount: counts.filter((x) => x.courseId === c.id).length,
         owner: { id: c.ownerId, displayName: o?.displayName ?? '', role: o?.role ?? 'teacher' },
@@ -120,7 +123,7 @@ export function createCommunityService(db: Db, images: CourseImageFiles) {
     /** Explore for visitors: what a student would see listed (public, published, not library courses). */
     async publicCatalog(cursor?: string) {
       const r = await this.catalog(null, { cursor });
-      return { items: r.items.map(({ id, title, description, language, grade, lessonCount, owner, logoAt, bannerAt }) => ({ id, title, description, language, grade, lessonCount, logoAt, bannerAt, teacher: owner.displayName })), nextCursor: r.nextCursor };
+      return { items: r.items.map(({ id, title, description, language, grade, lessonCount, owner, logoAt, bannerAt, logoUrl, bannerUrl }) => ({ id, title, description, language, grade, lessonCount, logoAt, bannerAt, logoUrl, bannerUrl, teacher: owner.displayName })), nextCursor: r.nextCursor };
     },
 
     /** A listed course's logo or banner for visitors: only courses the public catalog shows (404 otherwise). */

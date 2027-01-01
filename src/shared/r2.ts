@@ -7,6 +7,8 @@ export interface BlobStore {
   /** null when the object does not exist. */
   get(key: string): Promise<Buffer | null>;
   remove(key: string): Promise<void>;
+  /** A short-lived signed GET link straight to the object (the browser loads it directly), or null without one. */
+  url?(key: string): string | null;
 }
 
 /** Keys are server-generated (narration: `<course uuid>/<section uuid>/<sha256>.wav`); anything else is refused. */
@@ -43,8 +45,34 @@ export function r2Store(endpoint: string, bucket: string, accessKeyId: string, s
       signal: AbortSignal.timeout(timeoutMs),
     });
   }
+  const ready = !!(endpoint && bucket && accessKeyId && secretAccessKey);
   return {
-    status: endpoint && bucket && accessKeyId && secretAccessKey ? 'ready' : 'missing_credentials',
+    status: ready ? 'ready' : 'missing_credentials',
+    /**
+     * SigV4 query-string presign. Signed at the start of the current hour and valid 2 h, so a link is stable (browser-
+     * cacheable) within the hour and always has at least an hour left.
+     */
+    url(key) {
+      if (!ready || !safeKey.test(key)) return null;
+      const hour = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000);
+      const amzDate = hour.toISOString().replace(/[-:]|\.\d{3}/g, '');
+      const date = amzDate.slice(0, 8);
+      const scope = `${date}/auto/s3/aws4_request`;
+      const path = `/${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`;
+      const query = [
+        ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+        ['X-Amz-Credential', `${accessKeyId}/${scope}`],
+        ['X-Amz-Date', amzDate],
+        ['X-Amz-Expires', '7200'],
+        ['X-Amz-SignedHeaders', 'host'],
+      ]
+        .map(([k, v]) => `${encodeURIComponent(k ?? '')}=${encodeURIComponent(v ?? '')}`)
+        .join('&');
+      const canonical = ['GET', path, query, `host:${host}`, '', 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+      const signingKey = hmac(hmac(hmac(hmac(`AWS4${secretAccessKey}`, date), 'auto'), 's3'), 'aws4_request');
+      const signature = createHmac('sha256', signingKey).update(['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonical)].join('\n')).digest('hex');
+      return `${base}${path}?${query}&X-Amz-Signature=${signature}`;
+    },
     async put(key, body, contentType) {
       const r = await send('PUT', key, body, contentType);
       if (!r.ok) throw new Error(`r2 put ${r.status}`);
@@ -77,6 +105,7 @@ export function memoryBlobs(safeKey = CLIP_KEY): BlobStore & { keys(): string[] 
     async remove(key) {
       m.delete(key);
     },
+    url: (key) => (m.has(key) ? `https://blobs.test/${key}` : null),
     keys: () => [...m.keys()],
   };
 }

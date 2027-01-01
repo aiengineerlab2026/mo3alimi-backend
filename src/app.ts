@@ -117,8 +117,8 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
     ((env.MEDIA_STORAGE ?? (env.NODE_ENV === 'production' ? 'supabase' : 'local')) === 'supabase' ? supabaseStore(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, env.MEDIA_BUCKET) : localStore(env.MEDIA_LOCAL_DIR));
   const videos = createVideosService(db, store, env.MEDIA_MAX_VIDEO_MB * 1024 * 1024);
   const late: { assessments?: ReturnType<typeof createAssessmentsService> } = {};
-  // Course logos and banners in the R2 `courses` bucket (database when R2 is not configured).
-  const courseImages = courseImageFiles(db, deps.courseBlobs ?? r2Store(env.R2_ENDPOINT, env.R2_COURSES_BUCKET, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY, 30_000, COURSE_IMAGE_KEY));
+  // Course logos and banners (uploaded or AI-drawn) live in the R2 `courses` bucket.
+  const courseImages = courseImageFiles(db, deps.courseBlobs ?? r2Store(env.R2_COURSES_S3_URL.endpoint, env.R2_COURSES_S3_URL.bucket, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY, 30_000, COURSE_IMAGE_KEY), env.R2_COURSES_PUBLIC_URL);
   const courses = createCoursesService(db, ai, queue, courseImages, async (owner, lessonId, lessonPlan) => {
     if (!late.assessments) throw new Error('assessments service not ready');
     return late.assessments.requestGeneration(owner, lessonId, generateAssessmentBody.parse({}), `lesson-assessment-${lessonId}`, lessonPlan);

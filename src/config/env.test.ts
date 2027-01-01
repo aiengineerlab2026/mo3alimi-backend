@@ -45,4 +45,10 @@ describe('database TLS', () => {
     expect(() => loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://a.test' })).toThrow(/DATABASE_SSL/);
     expect(loadEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://a.test', DATABASE_SSL: 'verify' }).DATABASE_SSL).toBe('verify');
   });
+
+  it('reads the courses bucket from its S3 API URL, bucket included', () => {
+    expect(loadEnv({ R2_COURSES_S3_URL: 'https://acct.r2.cloudflarestorage.com/courses' }).R2_COURSES_S3_URL).toEqual({ endpoint: 'https://acct.r2.cloudflarestorage.com', bucket: 'courses' });
+    expect(loadEnv({}).R2_COURSES_S3_URL).toEqual({ endpoint: '', bucket: '' });
+    for (const bad of ['http://acct.r2.cloudflarestorage.com/courses', 'https://acct.r2.cloudflarestorage.com', 'https://acct.r2.cloudflarestorage.com/a/b']) expect(() => loadEnv({ R2_COURSES_S3_URL: bad })).toThrow(/R2_COURSES_S3_URL/);
+  });
 });

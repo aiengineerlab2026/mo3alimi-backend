@@ -403,7 +403,10 @@ export const courseDocuments = app
       flagged: boolean('flagged').notNull().default(false), // possible prompt-injection text found
       // An illustration AI drew for a lesson part, not a teacher's reference upload.
       aiGenerated: boolean('ai_generated').notNull().default(false),
+      // Kept files (images, PDFs) live in the R2 `courses` bucket under storageKey; content only while an upload is
+      // being read, or when R2 is not configured.
       content: bytea('content'),
+      storageKey: text('storage_key'),
       createdAt: createdAt(),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
     },
@@ -422,7 +425,7 @@ export const courseImages = app
       slot: text('slot').notNull(), // logo | banner
       kind: text('kind').notNull(), // png | jpeg | webp
       source: text('source').notNull(), // upload | ai
-      // Held in the R2 `courses` bucket under storageKey; content only when R2 is not configured.
+      // Held in the R2 `courses` bucket under storageKey (uploaded and AI-drawn). content is only leftover rows awaiting `images:to-r2`.
       content: bytea('content'),
       storageKey: text('storage_key'),
       updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

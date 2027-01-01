@@ -33,8 +33,15 @@ const schema = z
     // Server-only credentials: never sent to the browser, logs or prompts.
     R2_ENDPOINT: z.union([z.url({ protocol: /^https$/ }), z.literal('')]).default(''),
     R2_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('speeches'),
-    // Course logos and banners (same R2 account and credentials).
-    R2_COURSES_BUCKET: z.string().regex(/^[a-z0-9-]{3,63}$/).default('courses'),
+    // The courses bucket's S3 API URL, bucket included: https://<account>.r2.cloudflarestorage.com/courses. Course
+    // logos/banners and lesson files live there (same R2 credentials). Empty: not configured.
+    R2_COURSES_S3_URL: z
+      .union([z.url({ protocol: /^https$/ }).refine((u) => /^\/[a-z0-9-]{3,63}\/?$/.test(new URL(u).pathname), 'must end with /<bucket>'), z.literal('')])
+      .default('')
+      .transform((u) => (u ? { endpoint: new URL(u).origin, bucket: new URL(u).pathname.replace(/\//g, '') } : { endpoint: '', bucket: '' })),
+    // Public address of the courses bucket (r2.dev or a custom domain). Set: logos and banners load from it directly;
+    // lesson files keep short-lived signed links. Empty: everything uses signed links.
+    R2_COURSES_PUBLIC_URL: z.union([z.url({ protocol: /^https$/ }).transform((u) => u.replace(/\/+$/, '')), z.literal('')]).default(''),
     R2_ACCESS_KEY_ID: z.string().default(''),
     R2_SECRET_ACCESS_KEY: z.string().default(''),
     MEDIA_MAX_VIDEO_MB: z.coerce.number().int().min(1).max(2048).default(500),

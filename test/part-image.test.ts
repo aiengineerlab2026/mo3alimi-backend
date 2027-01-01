@@ -74,7 +74,12 @@ describe('part image', () => {
     await queue.idle();
     const draft = (await app.inject({ url: `/api/v1/lessons/${lesson.id}`, headers: t })).json<{ draft: { parts: { visuals: unknown[] }[] } | null }>().draft;
     expect(draft?.parts.map((p) => p.visuals.length)).toEqual([1, 1, 1]);
+    for (const p of draft?.parts ?? []) expect((p.visuals[0] as { url?: string }).url).toMatch(/^https:\/\/blobs\.test\/[0-9a-f-]{36}\/documents\/[0-9a-f-]{36}\.png$/); // direct bucket links
     expect(image.prompts).toHaveLength(3);
+    // the pictures are in the courses bucket, not the database
+    const docs = await db.select({ content: courseDocuments.content, key: courseDocuments.storageKey }).from(courseDocuments).where(eq(courseDocuments.aiGenerated, true));
+    expect(docs).toHaveLength(3);
+    for (const d of docs) expect(d).toEqual({ content: null, key: expect.stringMatching(/^[0-9a-f-]{36}\/documents\/[0-9a-f-]{36}\.png$/) as string });
   });
 
   it('503 when no image model is configured', async () => {
