@@ -449,6 +449,28 @@ export const courseImages = app
   )
   .enableRLS();
 
+/**
+ * Lesson parts embedded for the assistant's retrieval (RAG over course content). Filled on demand the first time a
+ * chat needs them; `content_hash` says when a part changed and must be embedded again.
+ */
+export const partEmbeddings = app
+  .table(
+  'part_embeddings',
+  {
+    partId: uuid('part_id')
+      .primaryKey()
+      .references(() => teachingParts.id, { onDelete: 'cascade' }),
+    courseId: uuid('course_id')
+      .notNull()
+      .references(() => courses.id, { onDelete: 'cascade' }),
+    embeddingModel: text('embedding_model').notNull(),
+    contentHash: text('content_hash').notNull(),
+    embedding: vector('embedding').notNull(),
+  },
+  (t) => [index('part_embeddings_course_idx').on(t.courseId)],
+  )
+  .enableRLS();
+
 /** Embedded chunks. Rows exist only for units inside some lesson's selected range. */
 export const documentChunks = app
   .table(

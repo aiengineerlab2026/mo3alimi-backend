@@ -365,6 +365,13 @@
       "when": 1798890322918,
       "tag": "0051_socket_tickets",
       "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1798900273570,
+      "tag": "0052_part_embeddings",
+      "breakpoints": true
     }
   ]
 }
