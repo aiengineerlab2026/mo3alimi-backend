@@ -35,7 +35,7 @@ export async function courseOutline(db: Db, userId: string, scope: ScopedCourse[
   const ids = scope.map((c) => c.id);
   const lessons = await db.select({ id: courseLessons.id, courseId: courseLessons.courseId, title: courseLessons.title }).from(courseLessons).where(inArray(courseLessons.courseId, ids)).orderBy(asc(courseLessons.position));
   const parts = lessons.length
-    ? await db.select({ lessonId: teachingParts.lessonId, title: teachingParts.title, type: teachingParts.type }).from(teachingParts).where(inArray(teachingParts.lessonId, lessons.map((l) => l.id))).orderBy(asc(teachingParts.position)).limit(MAX_OUTLINE_PARTS * 2)
+    ? await db.select({ lessonId: teachingParts.lessonId, title: teachingParts.title, type: teachingParts.type }).from(teachingParts).where(inArray(teachingParts.lessonId, lessons.map((l) => l.id))).orderBy(asc(teachingParts.lessonId), asc(teachingParts.position)).limit(4000)
     : [];
   const taking = scope.filter((c) => c.taking).map((c) => c.id);
   const results = taking.length
@@ -53,12 +53,12 @@ export async function courseOutline(db: Db, userId: string, scope: ScopedCourse[
     if (!mine.length) lines.push('  (no lessons)');
     mine.forEach((l, li) => {
       const ps = parts.filter((p) => p.lessonId === l.id);
-      lines.push(`  lesson ${li + 1} "${clean(l.title, 100)}" (${ps.length} parts):`);
+      lines.push(`  lesson ${li + 1} "${clean(l.title, 100)}" (${ps.length} parts, numbered 1 to ${ps.length} in lesson order):`);
       ps.forEach((p, pi) => {
         if (shown++ >= MAX_OUTLINE_PARTS) return;
         const r = c.taking ? results.find((x) => x.lessonId === l.id && x.partIndex === pi) : undefined;
         const how = !c.taking ? '' : !r ? ' — not reached yet' : ` — ${r.skipped ? 'skipped' : (RESULT[r.comprehension ?? ''] ?? 'seen')}${r.correct === null ? '' : r.correct ? ', question correct' : ', question wrong'}`;
-        lines.push(`    ${pi + 1}. ${clean(p.title, 90) || p.type}${how}`);
+        lines.push(`    part ${pi + 1}. ${clean(p.title, 90) || p.type}${how}`);
       });
     });
   }

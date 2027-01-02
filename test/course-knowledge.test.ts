@@ -13,7 +13,7 @@ const idOf = async (username: string) => must((await db.select({ id: users.id })
 async function courseWithParts(ownerId: string, title: string, parts: { title: string; content: string }[]) {
   const c = must((await db.insert(courses).values({ ownerId, title, language: 'en', visibility: 'public', status: 'published' }).returning())[0]);
   const l = must((await db.insert(courseLessons).values({ courseId: c.id, position: 0, title: `${title} lesson`, status: 'ready' }).returning())[0]);
-  await db.insert(teachingParts).values(parts.map((p, position) => ({ lessonId: l.id, position, type: 'question', ...p, question: 'Which one?', options: [{ id: 'a', text: 'SECRET-OPTION' }], correctFeedback: 'SECRET-FEEDBACK' })));
+  await db.insert(teachingParts).values(parts.map((p, position) => ({ lessonId: l.id, position, type: position === 0 ? 'concept' : 'exercise', ...p, question: 'Which one?', options: [{ id: 'a', text: 'SECRET-OPTION' }], correctFeedback: 'SECRET-FEEDBACK' })));
   return { courseId: c.id, lessonId: l.id };
 }
 
@@ -43,10 +43,10 @@ describe('assistant course knowledge', () => {
 
     // The whole outline, all 19 parts, with this learner's results.
     expect(sent).toContain('Course "Mathematics" (you take it: your result on each part):');
-    expect(sent).toContain('lesson 1 "Mathematics lesson" (19 parts):');
-    expect(sent).toContain('1. Step 1 — understood, question correct');
-    expect(sent).toContain('2. Step 2 — partly understood, question wrong');
-    expect(sent).toContain('19. Step 19 — not reached yet');
+    expect(sent).toContain('lesson 1 "Mathematics lesson" (19 parts, numbered 1 to 19 in lesson order):');
+    expect(sent).toContain('part 1. Step 1 — understood, question correct');
+    expect(sent).toContain('part 2. Step 2 — partly understood, question wrong');
+    expect(sent).toContain('part 19. Step 19 — not reached yet');
     // RAG: the nearest part comes back with its place in the course.
     expect(sent).toContain('[Course "Mathematics", lesson 1 "Mathematics lesson", part 13 "Step 13"]\nArrays show groups as rows of dots.');
     // Never another course's parts (it is public, so <platform> may name it), never answer options or feedback.
