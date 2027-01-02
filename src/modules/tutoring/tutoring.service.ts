@@ -52,6 +52,8 @@ const QUESTION_FORMATS: Partial<Record<string, readonly string[]>> = {
 };
 const ANGLES = ['an everyday scenario', 'a short case from work or school', 'applying the idea to a new example', 'choosing between two options', 'spotting a mistake in a claim', 'predicting what happens next', 'explaining why, in their own words'] as const;
 const CHECK = { ar: 'هل الفكرة واضحة؟', en: 'Is that clear?' };
+/** Asked after answering a learner's own question: move on, or keep asking about this part. */
+const NEXT = { ar: 'هل تريد الانتقال إلى الجزء التالي؟', en: 'Do you want to continue to the next part?' };
 
 /**
  * The live tutor: one engine for teacher previews and (once enrolment exists) real learners.
@@ -682,13 +684,15 @@ export function createTutoringService(db: Db, ai: AiService, courses: CoursesSer
       await record(next, ctx, { comprehension: out.comprehension, attempts: next.attempts, ...(answered && { answer: answered, correct: out.nextAction === 'reveal' ? false : judgeAnswer(part, answered, out.comprehension) }) });
       if (answered || (out.advancedQuestion && input.action === 'message')) await evaluate(next, ctx, { advanced: out.advancedQuestion && input.action === 'message' });
       if (moveOn) ({ s: next, ctx } = await finishPart(owner, next, ctx));
+      // The tutor answered the learner's own question without asking anything back.
+      else if (isAsk && out.nextAction !== 'ask' && !normalizeCheck(out.check)) await addMessage(next, { role: 'tutor', text: NEXT[ctx.course.language], check: { kind: 'next', options: [] } });
       return view(owner, next, ctx);
     },
   };
 }
 export type TutoringService = ReturnType<typeof createTutoringService>;
 
-type Check = { kind: 'choice' | 'yes_no' | 'text' | 'clear'; options: string[] };
+type Check = { kind: 'choice' | 'yes_no' | 'text' | 'clear' | 'next'; options: string[] };
 const storedVariant = z.object({
   question: z.string(),
   options: z.array(z.object({ id: z.string(), text: z.string() })).nullable(),
@@ -710,7 +714,7 @@ function checkOf(v: unknown): Check | null {
   const c = v && typeof v === 'object' ? (v as { check?: unknown }).check : null;
   if (!c || typeof c !== 'object') return null;
   const { kind, options } = c as { kind?: unknown; options?: unknown };
-  if (kind !== 'choice' && kind !== 'yes_no' && kind !== 'text' && kind !== 'clear') return null;
+  if (kind !== 'choice' && kind !== 'yes_no' && kind !== 'text' && kind !== 'clear' && kind !== 'next') return null;
   return { kind, options: Array.isArray(options) ? options.filter((o): o is string => typeof o === 'string').slice(0, 5) : [] };
 }
 

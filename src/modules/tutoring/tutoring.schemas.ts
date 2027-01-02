@@ -149,7 +149,7 @@ export const sessionView = z.object({
       /** Practice this reply started: played in the same chat once written (`assignmentId` is set then). */
       practice: z.object({ status: z.enum(['writing', 'ready', 'failed']), assignmentId: z.uuid().nullable() }).nullable(),
       /** How to answer the question this tutor message asks (shown under the latest one); clear = "Is that clear?". */
-      check: z.object({ kind: z.enum(['choice', 'yes_no', 'text', 'clear']), options: z.array(z.object({ id: z.string(), text: z.string() })) }).nullable(),
+      check: z.object({ kind: z.enum(['choice', 'yes_no', 'text', 'clear', 'next']), options: z.array(z.object({ id: z.string(), text: z.string() })) }).nullable(),
       createdAt: z.date(),
     }),
   ),

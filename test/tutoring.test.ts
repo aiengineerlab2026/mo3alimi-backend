@@ -373,7 +373,7 @@ describe('learning sessions (preview)', () => {
     // A follow-up may switch to a better diagram; each segment maps to its own elements, unknown ids dropped.
     reply(JSON.stringify({ diagramId: 'qa', comprehension: 'partial', nextAction: 'clarify', segments: [{ text: 'A question goes in.', nodes: ['q', 'ghost'], edges: [] }, { text: 'Then the **answer** comes out.', nodes: ['a'], edges: ['qa1'] }] }));
     v = (await send(v, { action: 'message', text: 'Where does my question go?' })).json<View>();
-    const answer = v.messages.at(-1) as Msg;
+    const answer = v.messages.at(-2) as Msg; // then the next-part question
     expect(answer.text).toBe('A question goes in.\n\nThen the **answer** comes out.');
     expect(answer.highlights?.diagramId).toBe('qa');
     expect(answer.highlights?.cues).toEqual([
@@ -477,6 +477,24 @@ describe('learning sessions (preview)', () => {
     v = (await send(v, { action: 'skip' })).json<View>();
     expect(v.part?.index).toBe(1);
     expect(v.messages.at(-1)?.check).toEqual({ kind: 'text', options: [] });
+  });
+
+  it("asks whether to move on after answering the learner's own question, and 'yes' goes to the next part", async () => {
+    const { start, send, reply, lessons } = await setup();
+    let v = (await start({ lessonId: lessons[0], source: 'draft', restart: true })).json<View>();
+    reply(turn({ reply: 'Planes keep moving too.', comprehension: 'partial', nextAction: 'clarify', check: null }));
+    v = (await send(v, { action: 'message', text: 'What about planes?' })).json<View>();
+    expect(v.messages.at(-2)?.text).toBe('Planes keep moving too.');
+    expect(v.messages.at(-1)).toMatchObject({ role: 'tutor', text: 'Do you want to continue to the next part?', check: { kind: 'next', options: [] } });
+    expect(v.part?.index).toBe(0);
+
+    // A reply that already asks something keeps its own controls instead.
+    reply(turn({ reply: 'Which one?', comprehension: 'partial', nextAction: 'clarify', check: { kind: 'yes_no' } }));
+    v = (await send(v, { action: 'message', text: 'And boats?' })).json<View>();
+    expect(v.messages.at(-1)?.check).toEqual({ kind: 'yes_no', options: [] });
+
+    v = (await send(v, { action: 'understood', text: 'Yes, next part' })).json<View>();
+    expect(v.part?.index).toBe(1);
   });
 
   it('resets extra questions when the lesson moves to the next lesson', async () => {
