@@ -1,7 +1,7 @@
-import { and, eq, gt, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import type { Env } from '../../config/env.js';
 import type { Db } from '../../db/client.js';
-import { passwordResets, sessions, users } from '../../db/schema.js';
+import { passwordResets, sessions, socketTickets, users } from '../../db/schema.js';
 import { audit } from '../../shared/audit.js';
 import { randomToken, sha256 } from '../../shared/crypto.js';
 import { AppError } from '../../shared/http/errors.js';
@@ -29,6 +29,26 @@ export function createAuthService(db: Db, env: Env, log: { warn: (o: object, m: 
     const expiresAt = new Date(Date.now() + env.SESSION_TTL_HOURS * 3600_000);
     await db.insert(sessions).values({ tokenHash: sha256(token), userId: user.id, expiresAt, ip: ip ?? null });
     return { token, expiresAt: expiresAt.toISOString(), user: toPublic(user) };
+  }
+
+  async function sessionUser(which: SQL): Promise<AuthUser | null> {
+    const now = new Date();
+    const [row] = await db
+      .select({ session: sessions, user: users })
+      .from(sessions)
+      .innerJoin(users, eq(users.id, sessions.userId))
+      .where(and(which, gt(sessions.expiresAt, now)))
+      .limit(1);
+    if (!row || row.user.disabled) return null;
+    if (row.user.devSeed && env.NODE_ENV !== 'development') return null;
+    if (now.getTime() - row.session.lastSeenAt.getTime() > IDLE_MS) {
+      await db.delete(sessions).where(eq(sessions.id, row.session.id));
+      return null;
+    }
+    if (now.getTime() - row.session.lastSeenAt.getTime() > 5 * 60_000) {
+      await db.update(sessions).set({ lastSeenAt: now }).where(eq(sessions.id, row.session.id));
+    }
+    return { ...toPublic(row.user), sessionId: row.session.id };
   }
 
   return {
@@ -75,24 +95,23 @@ export function createAuthService(db: Db, env: Env, log: { warn: (o: object, m: 
     },
 
     /** Resolves a bearer token to a user, enforcing expiry, idle timeout and disabled accounts. */
-    async authenticate(token: string): Promise<AuthUser | null> {
-      const now = new Date();
-      const [row] = await db
-        .select({ session: sessions, user: users })
-        .from(sessions)
-        .innerJoin(users, eq(users.id, sessions.userId))
-        .where(and(eq(sessions.tokenHash, sha256(token)), gt(sessions.expiresAt, now)))
-        .limit(1);
-      if (!row || row.user.disabled) return null;
-      if (row.user.devSeed && env.NODE_ENV !== 'development') return null;
-      if (now.getTime() - row.session.lastSeenAt.getTime() > IDLE_MS) {
-        await db.delete(sessions).where(eq(sessions.id, row.session.id));
-        return null;
-      }
-      if (now.getTime() - row.session.lastSeenAt.getTime() > 5 * 60_000) {
-        await db.update(sessions).set({ lastSeenAt: now }).where(eq(sessions.id, row.session.id));
-      }
-      return { ...toPublic(row.user), sessionId: row.session.id };
+    authenticate: (token: string) => sessionUser(eq(sessions.tokenHash, sha256(token))),
+
+    /** The session's user again (a long-lived socket re-checks before each message, so logout and expiry end it). */
+    authenticateSession: (sessionId: string) => sessionUser(eq(sessions.id, sessionId)),
+
+    /** A one-use ticket, valid for a minute, to open the chat socket as this session (the session token stays server-side). */
+    async socketTicket(sessionId: string) {
+      const ticket = randomToken();
+      await db.delete(socketTickets).where(lt(socketTickets.expiresAt, new Date())); // ponytail: expired tickets swept on issue
+      await db.insert(socketTickets).values({ tokenHash: sha256(ticket), sessionId, expiresAt: new Date(Date.now() + 60_000) });
+      return ticket;
+    },
+
+    /** Spends a socket ticket: the same checks as a bearer token, and it can never be used twice. */
+    async redeemSocketTicket(ticket: string): Promise<AuthUser | null> {
+      const [t] = await db.delete(socketTickets).where(and(eq(socketTickets.tokenHash, sha256(ticket)), gt(socketTickets.expiresAt, new Date()))).returning({ sessionId: socketTickets.sessionId });
+      return t ? sessionUser(eq(sessions.id, t.sessionId)) : null;
     },
 
     async logout(sessionId: string) {

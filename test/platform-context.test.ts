@@ -61,11 +61,22 @@ describe('assistant platform context', () => {
     expect(teacher).toContain('Cedar Organization');
     expect(teacher).not.toContain('Library geometry'); // admin courses are for organizations only
     expect(teacher).not.toContain('Birch Organization');
+    expect(teacher).not.toContain('Courses you are taking yourself'); // joined nothing yet
+
+    // A teacher taking a course sees their own progress, like a learner.
+    await db.insert(courseMembers).values({ courseId: open, userId: tea });
+    const learningTeacher = await ask('tea');
+    expect(learningTeacher).toContain('Courses you are taking yourself');
+    expect(learningTeacher).toContain('Open biology by Omar Teacher (teacher): progress 0% (0 of 0 parts done); not started');
+    await db.delete(courseMembers).where(eq(courseMembers.userId, tea));
 
     const student = await ask('stu');
     expect(student).toContain('Your courses and progress');
     expect(student).toContain('Open biology by Omar Teacher (teacher): progress 0% (0 of 0 parts done); not started');
     expect(student).not.toContain('Cedar Organization');
+    expect(student).toMatch(/Your account: student, member since \d{4}-\d{2}-\d{2}/);
+    expect(student).toContain('Your accomplishments: 0 of 1 course(s) finished, 0 lesson(s) finished.');
+    expect(student).toContain('certificates earned: none yet');
 
     const admin = await ask('adm');
     expect(admin).toContain('Cedar Organization: 1 teacher(s)');

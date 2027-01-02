@@ -30,6 +30,14 @@ export const authRoutes: FastifyPluginAsyncZod<{ auth: AuthService }> = async (a
     },
   );
 
+  // A one-minute, one-use ticket for the chat socket, fetched by the web server with the session and handed to the
+  // browser, which never sees the session token itself.
+  app.post(
+    '/auth/socket-ticket',
+    { config: { access: anyRole, rateLimit: { max: 20, timeWindow: '1 minute' } }, schema: { tags: ['auth'], response: { 201: z.object({ ticket: z.string() }) } } },
+    async (req, reply) => reply.code(201).send({ ticket: await auth.socketTicket(requireUser(req).sessionId) }),
+  );
+
   app.get(
     '/auth/me',
     { config: { access: { ...anyRole, allowPendingPasswordChange: true } }, schema: { tags: ['auth'], response: { 200: publicUser } } },

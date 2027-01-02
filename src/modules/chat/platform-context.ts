@@ -2,6 +2,7 @@ import { and, asc, count, desc, eq, inArray, isNotNull, ne, sql } from 'drizzle-
 import type { Db } from '../../db/client.js';
 import { examAttempts, exams, classCourses, classes, classStudents, courseMembers, courses, courseLessons, courseStaff, exerciseAnswers, exerciseAssignments, exerciseQuestions, exercises, learningResults, learningSessions, organizationTeachers, teachingParts, users } from '../../db/schema.js';
 import { evaluationText, loadEvaluations } from './lesson-evaluations.js';
+import { currentRating } from '../courses/evaluation.js';
 import type { AuthUser } from '../../shared/http/access.js';
 import { discoverable } from '../courses/course-access.js';
 import { neutralizeCatalog } from './teacher-catalog.js';
@@ -27,6 +28,9 @@ const PUBLISHER: Record<string, string> = { admin: 'platform admin', organizatio
  */
 export async function loadPlatformContext(db: Db, user: Pick<AuthUser, 'id' | 'role'>, progress: ProgressFact[] = []): Promise<string> {
   const lines: string[] = [];
+  // No name or contact details: learners include minors and this goes to the AI provider.
+  const [me] = await db.select({ createdAt: users.createdAt }).from(users).where(eq(users.id, user.id)).limit(1);
+  lines.push(`Your account: ${user.role}, member since ${me?.createdAt.toISOString().slice(0, 10) ?? 'unknown'}`);
 
   // Published courses this role may discover: the same rule as Explore.
   const published = await db
@@ -96,6 +100,11 @@ export async function loadPlatformContext(db: Db, user: Pick<AuthUser, 'id' | 'r
     for (const s of organizations) lines.push(`  - ${field(s.name, 80)}: ${s.teachers} teacher(s)`);
   }
   lines.push(...(await examLines(db, user)));
+  // Staff can take courses too: their own learning, same as a learner's, when they joined any course.
+  if (user.role !== 'student') {
+    const [joined] = await db.select({ id: courseMembers.courseId }).from(courseMembers).where(eq(courseMembers.userId, user.id)).limit(1);
+    if (joined) lines.push('Courses you are taking yourself, as a learner (your own progress, not your learners\'):', ...(await learnerLines(db, user.id, progress)));
+  }
   return `<platform>\n${lines.join('\n')}\n</platform>`;
 }
 
@@ -110,7 +119,7 @@ const pct = (n: number | null) => `${Math.round((n ?? 0) * 100)}%`;
 async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): Promise<string[]> {
   const lines: string[] = [];
   const mine = await db
-    .select({ courseId: courses.id, title: courses.title, owner: users.displayName, ownerRole: users.role, viaClass: courseMembers.classId, sessionId: learningSessions.id, status: learningSessions.status, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex, memory: learningSessions.memory, updatedAt: learningSessions.updatedAt })
+    .select({ courseId: courses.id, title: courses.title, certificate: courses.certificate, owner: users.displayName, ownerRole: users.role, viaClass: courseMembers.classId, sessionId: learningSessions.id, status: learningSessions.status, lessonId: learningSessions.lessonId, partIndex: learningSessions.partIndex, memory: learningSessions.memory, updatedAt: learningSessions.updatedAt })
     .from(courseMembers)
     .innerJoin(courses, eq(courses.id, courseMembers.courseId))
     .innerJoin(users, eq(users.id, courses.ownerId))
@@ -190,6 +199,18 @@ async function learnerLines(db: Db, userId: string, progress: ProgressFact[]): P
     const miscon = (Array.isArray(m.memory?.misconceptions) ? m.memory.misconceptions : []).filter((x): x is string => typeof x === 'string').slice(-3);
     if (miscon.length) lines.push(`    tutor notes: ${miscon.map((x) => field(x, 100)).join('; ')}`);
   }
+
+  // Accomplishments: what the learner finished and earned, so "what have I achieved?" has a real answer.
+  const finishedCourses = ids.flatMap((id) => {
+    const m = mine.find((x) => x.courseId === id && x.status === 'finished');
+    return m ? [m] : [];
+  });
+  const finishedLessons = evals.filter((e) => e.completedAt);
+  const top = finishedLessons.filter((e) => currentRating(e) === 'excellent' || currentRating(e) === 'very_good').length;
+  lines.push(
+    `Your accomplishments: ${finishedCourses.length} of ${ids.length} course(s) finished, ${finishedLessons.length} lesson(s) finished${top ? ` (${top} rated excellent or very good)` : ''}.`,
+    `  certificates earned: ${finishedCourses.filter((m) => m.certificate !== 'none').map((m) => field(m.title, 120)).join(', ') || 'none yet'}`,
+  );
 
   lines.push(...(await deadlineLines(db, userId, ids, mine, secs)));
 

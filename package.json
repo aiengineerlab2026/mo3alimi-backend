@@ -37,6 +37,7 @@
     "omggif": "1.0.10",
     "pg": "^8.23.1",
     "pg-boss": "^12.43.0",
+    "socket.io": "^4.8.4",
     "unpdf": "^3.1.0",
     "zod": "^4.6.7"
   },
@@ -48,6 +49,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "drizzle-kit": "^0.31.11",
     "eslint": "^10.17.0",
+    "socket.io-client": "^4.8.4",
     "tsx": "^4.23.16",
     "typescript": "~5.9",
     "typescript-eslint": "^8.76.0",

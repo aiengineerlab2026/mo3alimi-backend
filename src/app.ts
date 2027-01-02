@@ -17,7 +17,8 @@ import type { Embedder, ImageGen, LlmProvider, SpeechSynth } from './modules/ai/
 import { adminRoutes } from './modules/admin/admin.routes.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
-import { chatRoutes } from './modules/chat/chat.routes.js';
+import { chatReplier, chatRoutes } from './modules/chat/chat.routes.js';
+import { attachChatSocket } from './modules/chat/chat.socket.js';
 import { assessmentsRoutes } from './modules/assessments/assessments.routes.js';
 import { generateAssessmentBody } from './modules/assessments/assessments.schemas.js';
 import { ASSESSMENT_JOB, createAssessmentsService } from './modules/assessments/assessments.service.js';
@@ -171,6 +172,12 @@ export async function buildApp(env: Env, deps: AppDeps = {}) {
   await app.register(healthRoutes, { db });
   await app.register(authRoutes, { prefix: '/api/v1', auth });
   await app.register(chatRoutes, { prefix: '/api/v1', db, ai, courses, exercises });
+  // The assistant chat over socket.io, on the same HTTP server (see chat.socket.ts for how it is secured).
+  const io = attachChatSocket(app.server, { origins: env.CORS_ORIGINS, auth, replier: chatReplier({ db, ai, courses, exercises }), log: app.log });
+  // Before the server closes (it waits for open connections); only the sockets, as io.close() would close the server too.
+  app.addHook('preClose', () => {
+    io.disconnectSockets(true);
+  });
   await app.register(adminRoutes, { prefix: '/api/v1', db, ai });
   await app.register(guestRoutes, { prefix: '/api/v1', db, ai, env });
   await app.register(coursesRoutes, { prefix: '/api/v1', courses });

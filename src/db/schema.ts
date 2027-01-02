@@ -73,6 +73,21 @@ export const sessions = app
   )
   .enableRLS();
 
+/** One-use, one-minute tickets that let the browser open the chat socket without ever holding the session token. */
+export const socketTickets = app
+  .table(
+  'socket_tickets',
+  {
+    tokenHash: text('token_hash').primaryKey(), // sha256 of the ticket; the ticket itself is never stored
+    sessionId: uuid('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [index('socket_tickets_session_idx').on(t.sessionId)],
+  )
+  .enableRLS();
+
 export const passwordResets = app
   .table(
   'password_resets',
